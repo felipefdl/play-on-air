@@ -169,11 +169,9 @@ impl MediaLoadRequest {
     }
   }
 
-  /// `QUEUE_UPDATE` that replaces the metadata of the playing queue item in place.
-  ///
-  /// The Default Media Receiver has no other sender message that changes metadata of
-  /// loaded media; updating the current item keeps the same `contentId`, so the live
-  /// stream is not re-fetched (a re-LOAD would drop Cast's buffer and gap the audio).
+  /// Request an in-place metadata change for the current queue item. Keeping the same
+  /// `contentId` avoids a new LOAD and preserves buffered audio. The receiver decides
+  /// when to refresh its display.
   pub fn queue_update_payload(&self, request_id: u32, media_session_id: i32, item_id: i32) -> serde_json::Value {
     serde_json::json!({
       "type": "QUEUE_UPDATE",

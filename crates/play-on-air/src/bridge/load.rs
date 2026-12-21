@@ -21,6 +21,7 @@ struct ReloadPlan {
   pool: Arc<dyn CastControl>,
   route: Arc<CastRoute>,
   request: MediaLoadRequest,
+  track: Arc<Mutex<CastTrack>>,
   volume: LoadVolumePolicy,
   alive: Arc<AtomicBool>,
   late_stop_allowed: Arc<AtomicBool>,
@@ -128,10 +129,17 @@ enum LoadAttempt {
 pub(super) fn cast_load_media(
   pool: &dyn CastControl,
   route: &CastRoute,
-  request: MediaLoadRequest,
+  mut request: MediaLoadRequest,
+  current_track: Option<&Mutex<CastTrack>>,
   volume: LoadVolumePolicy,
 ) -> Result<crate::cast::MediaSessionRef> {
-  let session = pool.load(&route.media(), request)?;
+  // A skip can deliver the next track and artwork while the re-LOAD waits for audio.
+  // Resolve the route first, then snapshot the track without holding either lock over I/O.
+  let media_key = route.media();
+  if let Some(track) = current_track {
+    request.track.clone_from(&track.lock());
+  }
+  let session = pool.load(&media_key, request)?;
   if let Some(level) = volume_after_load(volume)
     && let Err(err) = pool.set_volume(&route.volume(), level)
   {
@@ -196,7 +204,7 @@ pub(super) fn spawn_rollover_reload_loop(
           let load_pool = Arc::clone(&pool);
           let load_route = Arc::clone(&route);
           let url = stream_url.clone();
-          let load_track = track.lock().clone();
+          let load_track = Arc::clone(&track);
           let last_volume = *last_volume_linear.lock();
           let alive = Arc::clone(&session_alive);
           let late_stop = Arc::clone(&late_stop_allowed);
@@ -223,7 +231,8 @@ pub(super) fn spawn_rollover_reload_loop(
               let result = cast_load_media(
                 load_pool.as_ref(),
                 &load_route,
-                MediaLoadRequest::wav(url, CastStreamKind::Buffered).with_track(load_track),
+                MediaLoadRequest::wav(url, CastStreamKind::Buffered),
+                Some(&load_track),
                 LoadVolumePolicy::Rollover { last_volume },
               );
               // Late LOAD after full end: STOP so playback cannot revive against a dead HTTP server.
@@ -365,13 +374,13 @@ impl Bridge {
       let request = match session.egress {
         EgressKind::FlacLive => MediaLoadRequest::flac(session.stream_url.clone(), CastStreamKind::Live),
         EgressKind::WavBuffered => MediaLoadRequest::wav(session.stream_url.clone(), CastStreamKind::Buffered),
-      }
-      .with_track(session.track.lock().clone());
+      };
       let last_volume = *session.last_volume_linear.lock();
       let plan = ReloadPlan {
         pool: Arc::clone(&session.pool),
         route: Arc::clone(&session.route),
         request,
+        track: Arc::clone(&session.track),
         volume: LoadVolumePolicy::Rollover { last_volume },
         alive: Arc::clone(&session.session_alive),
         late_stop_allowed: Arc::clone(&session.late_stop_allowed),
@@ -388,6 +397,7 @@ impl Bridge {
       pool,
       route,
       request,
+      track,
       volume,
       alive,
       late_stop_allowed,
@@ -476,7 +486,7 @@ impl Bridge {
           let _sent = result_tx.send(LoadAttempt::Paused);
           return;
         }
-        let result = cast_load_media(pool.as_ref(), &route, request, volume);
+        let result = cast_load_media(pool.as_ref(), &route, request, Some(&track), volume);
         // If pause landed during LOAD, treat success as late and STOP (B1/B2).
         if paused_flag.load(Ordering::Acquire) {
           let _ok = pool.stop_best_effort(&id, Duration::from_secs(2));
@@ -766,6 +776,7 @@ mod tests {
           load_pool.as_ref(),
           &CastRoute::new("missing-device", "missing-device"),
           MediaLoadRequest::wav("http://127.0.0.1:9/stream".to_owned(), CastStreamKind::Buffered),
+          None,
           LoadVolumePolicy::Rollover { last_volume: None },
         )
       })

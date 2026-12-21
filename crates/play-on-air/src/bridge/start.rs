@@ -422,7 +422,8 @@ impl Bridge {
     stream_url: &str,
     egress: &mut EgressKind,
   ) -> Result<crate::cast::MediaSessionRef> {
-    let track = self.load_track(device_id, media, &device.name);
+    // Metadata may change while the receiver tries FLAC. Read it anew for each attempt.
+    let track = || self.load_track(device_id, media, &device.name);
     match *egress {
       EgressKind::FlacLive => {
         media.set_content(MediaContent::LiveFlac {
@@ -433,7 +434,7 @@ impl Bridge {
         let flac_result = self
           .blocking_load(
             route,
-            MediaLoadRequest::flac(stream_url.to_owned(), CastStreamKind::Live).with_track(track.clone()),
+            MediaLoadRequest::flac(stream_url.to_owned(), CastStreamKind::Live).with_track(track()),
           )
           .await?;
         match flac_result {
@@ -461,7 +462,7 @@ impl Bridge {
             self
               .blocking_load(
                 route,
-                MediaLoadRequest::wav(stream_url.to_owned(), CastStreamKind::Buffered).with_track(track),
+                MediaLoadRequest::wav(stream_url.to_owned(), CastStreamKind::Buffered).with_track(track()),
               )
               .await?
           },
@@ -476,7 +477,7 @@ impl Bridge {
         self
           .blocking_load(
             route,
-            MediaLoadRequest::wav(stream_url.to_owned(), CastStreamKind::Buffered).with_track(track),
+            MediaLoadRequest::wav(stream_url.to_owned(), CastStreamKind::Buffered).with_track(track()),
           )
           .await?
       },
@@ -491,7 +492,7 @@ impl Bridge {
     let pool = Arc::clone(&self.cast_pool);
     let load_route = Arc::clone(route);
     tokio::task::spawn_blocking(move || {
-      cast_load_media(pool.as_ref(), &load_route, request, LoadVolumePolicy::PreserveDevice)
+      cast_load_media(pool.as_ref(), &load_route, request, None, LoadVolumePolicy::PreserveDevice)
     })
     .await
     .map_err(|join_err| Error::Bridge(format!("Cast load task join: {join_err}")))

@@ -11,7 +11,7 @@ use crate::audio::PcmRing;
 use crate::bridge::start::CAST_START_LEAD;
 use crate::bridge::state::{CastRoute, DeviceState, EgressKind, PlayingSession, SessionTasks};
 use crate::bridge::{Bridge, RingLookup};
-use crate::cast::CastControl;
+use crate::cast::{CastControl, CastTrack};
 use crate::media::MediaServerHandle;
 
 /// Stereo 48 kHz ring of an AirPlay stream whose sender has sent ahead: it already holds
@@ -61,7 +61,7 @@ pub(super) fn test_playing_session(
     session_alive: Arc::new(AtomicBool::new(true)),
     late_stop_allowed: Arc::new(AtomicBool::new(true)),
     last_volume_linear: Arc::new(Mutex::new(None)),
-    track: Arc::new(Mutex::new(crate::cast::CastTrack::default())),
+    track: Arc::new(Mutex::new(CastTrack::default())),
     inflight_load: Arc::new(Mutex::new(None)),
     reload_flight: Arc::new(tokio::sync::Mutex::new(())),
   }
@@ -165,6 +165,8 @@ impl std::fmt::Debug for LoadHook {
 #[derive(Debug, Default)]
 pub(super) struct FakeCast {
   calls: Mutex<Vec<CastCall>>,
+  loaded_tracks: Mutex<Vec<CastTrack>>,
+  metadata_updates: Mutex<Vec<CastTrack>>,
   /// Answers to `SET_PLAYBACK_DEVICES`, in order; an empty queue answers success, no move.
   answers: Mutex<std::collections::VecDeque<crate::error::Result<crate::cast::PlaybackSessionUpdate>>>,
   /// Run (once) while the next LOAD is on the wire.
@@ -202,6 +204,14 @@ impl FakeCast {
     self.volumes.lock().clone()
   }
 
+  pub(super) fn loaded_tracks(&self) -> Vec<CastTrack> {
+    self.loaded_tracks.lock().clone()
+  }
+
+  pub(super) fn metadata_updates(&self) -> Vec<CastTrack> {
+    self.metadata_updates.lock().clone()
+  }
+
   pub(super) fn calls(&self) -> Vec<CastCall> {
     self.calls.lock().clone()
   }
@@ -215,8 +225,9 @@ impl CastControl for FakeCast {
   fn load(
     &self,
     key: &str,
-    _request: crate::cast::MediaLoadRequest,
+    request: crate::cast::MediaLoadRequest,
   ) -> crate::error::Result<crate::cast::MediaSessionRef> {
+    self.loaded_tracks.lock().push(request.track);
     self.record(CastCall::Load(key.to_owned()));
     let pending = self.load_hook.lock().take();
     if let Some(LoadHook(hook)) = pending {
@@ -271,7 +282,8 @@ impl CastControl for FakeCast {
     self.record(CastCall::SessionEnded(key.to_owned()));
   }
 
-  fn update_metadata(&self, key: &str, _track: crate::cast::CastTrack) {
+  fn update_metadata(&self, key: &str, track: CastTrack) {
+    self.metadata_updates.lock().push(track);
     self.record(CastCall::Metadata(key.to_owned()));
   }
 

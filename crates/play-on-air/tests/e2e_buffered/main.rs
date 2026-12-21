@@ -430,6 +430,71 @@ async fn pause_then_resume_continues_where_it_stopped() {
   harness.stop().await;
 }
 
+/// A continuous stream changes title before Cast supplies its queue id. The title and
+/// later artwork must reach that item without replacing the stream or pausing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn now_playing_follows_late_queue_item_without_interrupting_audio() {
+  let _serial = SERIAL.lock().await;
+  let harness = Harness::start("metadata").await;
+  let (low, _high) = fixtures();
+  let mut sender = Sender::connect(harness.rtsp_port).await;
+  sender.now_playing("First", Some(b"cover one")).await;
+  let first = Cursor { seq: 1, rtp: 0x7000_0000 };
+  let _end = sender
+    .send_frames(first, frames_for(20), |i| (&low, (i % FRAMES_PER_UNIT) as usize))
+    .await;
+  sender.play_at_now(first.rtp).await;
+  harness.wait_for_tone(Tone::Low, 1.0, START_DEADLINE).await;
+
+  sender.now_playing("Second", None).await;
+  // Let the existing ownership probe supply the item id, with no more sender events.
+  let title_update = wait_for_queue_update(&harness.cast, 0).await;
+  let item = &title_update.payload["items"][0];
+  assert_eq!(item["itemId"], 17);
+  assert_eq!(item["media"]["metadata"]["title"], "Second");
+  assert!(item["media"]["metadata"]["images"][0].is_null(), "stale cover");
+
+  sender.now_playing("Second", Some(b"cover two")).await;
+  let cover_update = wait_for_queue_update(&harness.cast, 1).await;
+  let commands = harness.cast.commands();
+  let load = commands.iter().find(|cmd| cmd.kind == "LOAD").expect("initial LOAD");
+  let original = &load.payload["media"];
+  assert_eq!(original["metadata"]["title"], "First");
+  let original_cover = original["metadata"]["images"][0]["url"].as_str().expect("first cover");
+  let updated = &cover_update.payload["items"][0]["media"];
+  assert_eq!(updated["metadata"]["title"], "Second");
+  let new_cover = updated["metadata"]["images"][0]["url"].as_str().expect("second cover");
+  assert_ne!(new_cover, original_cover);
+  for update in [&title_update, &cover_update] {
+    assert_eq!(update.destination, load.destination);
+    assert_eq!(update.payload["mediaSessionId"], 1);
+    assert_eq!(update.payload["items"][0]["media"]["contentId"], original["contentId"]);
+  }
+  assert_eq!(commands.iter().filter(|cmd| cmd.kind == "LOAD").count(), 1);
+  assert!(
+    !commands
+      .iter()
+      .any(|cmd| matches!(cmd.kind.as_str(), "PAUSE" | "PLAY" | "STOP"))
+  );
+  assert_eq!(harness.ring_overflow_frames(), 0);
+  assert_no_audio_loss_warnings();
+  sender.teardown().await;
+  harness.stop().await;
+}
+
+async fn wait_for_queue_update(cast: &FakeCast, index: usize) -> fake_cast::Command {
+  tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      if let Some(update) = cast.commands().into_iter().filter(|cmd| cmd.kind == "QUEUE_UPDATE").nth(index) {
+        return update;
+      }
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+  })
+  .await
+  .expect("Cast queue update")
+}
+
 /// (c) Track skip: rate 0, FLUSHBUFFERED (flush-all), then a new RTP epoch with a new anchor.
 /// Nothing from the old track reaches Cast after the flush; the new track starts promptly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

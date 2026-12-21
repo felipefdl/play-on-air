@@ -427,15 +427,15 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::cast::CastControl;
-  use crate::cast::CastPool;
+  use crate::cast::{CastControl, CastPool, CastTrack};
 
+  use crate::airplay::NowPlaying;
   use crate::audio::PcmRing;
   use crate::bridge::load::ReloadOutcome;
   use crate::bridge::start::CAST_START_LEAD;
   use crate::bridge::teardown::{TeardownCastPolicy, teardown_playing};
   use crate::bridge::test_support::{CastCall, FakeCast, insert_playing, started_ring, test_playing_session};
-  use crate::media::MediaServer;
+  use crate::media::{Artwork, MediaServer};
   use crate::registry::DeviceRegistry;
 
   /// Bridge on a recording [`FakeCast`] with one Playing session for `device_id`.
@@ -611,6 +611,99 @@ mod tests {
       "re-LOAD as soon as the lead is queued"
     );
     bridge.handle_session_end("dev-lead").await;
+  }
+
+  fn song(title: &str) -> NowPlaying {
+    NowPlaying {
+      title: Some(title.to_owned()),
+      ..NowPlaying::default()
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn skip_reload_uses_track_and_artwork_received_during_lead_wait() {
+    const DEV: &str = "dev-skip-track";
+    let (bridge, fake) = fake_bridge(DEV).await;
+    let ring = with_session(&bridge, DEV, |session| Arc::clone(&session.ring));
+    bridge.handle_now_playing(DEV, &song("First"));
+    ring.clear();
+    bridge.handle_flush(DEV);
+
+    // Poll the re-LOAD first: with no prior LOAD and an empty ring it suspends in the
+    // lead wait. Only then send the new title, its separate artwork event, and the audio.
+    let (outcome, ()) = tokio::join!(
+      biased;
+      bridge.reload_playing_media(DEV, 1, "flush_resume", Some(1)),
+      async {
+        let mut next = song("Second");
+        bridge.handle_now_playing(DEV, &next);
+        next.artwork = Some(Arc::new(Artwork {
+          id: 42,
+          content_type: "image/jpeg".to_owned(),
+          body: bytes::Bytes::from_static(b"jpeg"),
+        }));
+        bridge.handle_now_playing(DEV, &next);
+        let lead_frames = 48_000 * usize::try_from(CAST_START_LEAD.as_secs()).expect("lead secs");
+        ring.push_f32(&vec![0.01; lead_frames * 2]);
+      }
+    );
+    assert_eq!(outcome, ReloadOutcome::Loaded);
+    let image_url = with_session(&bridge, DEV, |session| format!("{}/artwork/42", session.media.base_url));
+    assert_eq!(
+      fake.loaded_tracks(),
+      [CastTrack {
+        title: Some("Second".to_owned()),
+        image_url: Some(image_url),
+        ..CastTrack::default()
+      }]
+    );
+    bridge.handle_session_end(DEV).await;
+  }
+
+  #[tokio::test]
+  async fn seek_reload_preserves_current_track() {
+    const DEV: &str = "dev-seek-track";
+    let (bridge, fake) = fake_bridge(DEV).await;
+    bridge.handle_now_playing(DEV, &song("Same song"));
+    bridge.handle_flush(DEV);
+    assert_eq!(
+      bridge.reload_playing_media(DEV, 1, "flush_resume", Some(1)).await,
+      ReloadOutcome::Loaded
+    );
+    assert_eq!(
+      fake.loaded_tracks(),
+      [CastTrack {
+        title: Some("Same song".to_owned()),
+        ..CastTrack::default()
+      }]
+    );
+    bridge.handle_session_end(DEV).await;
+  }
+
+  #[tokio::test]
+  async fn natural_advance_only_updates_metadata() {
+    const DEV: &str = "dev-advance";
+    let (bridge, fake) = fake_bridge(DEV).await;
+    bridge.handle_now_playing(DEV, &song("First"));
+    bridge.handle_now_playing(DEV, &song("Second"));
+    assert_eq!(
+      fake.calls(),
+      [CastCall::Metadata(DEV.to_owned()), CastCall::Metadata(DEV.to_owned())]
+    );
+    assert_eq!(
+      fake.metadata_updates(),
+      [
+        CastTrack {
+          title: Some("First".to_owned()),
+          ..CastTrack::default()
+        },
+        CastTrack {
+          title: Some("Second".to_owned()),
+          ..CastTrack::default()
+        }
+      ]
+    );
+    bridge.handle_session_end(DEV).await;
   }
 
   /// Skip while paused (and resumed much later): the flush stays owed, so the resume re-LOADs

@@ -122,6 +122,52 @@ pub struct NowPlaying {
   pub artwork: Option<Arc<Artwork>>,
 }
 
+/// Keep sender identifiers private, alongside the snapshot they describe.
+#[derive(Debug, Default)]
+struct NowPlayingState {
+  snapshot: NowPlaying,
+  item_id: Option<u32>,
+  persistent_id: Option<u64>,
+}
+
+impl NowPlayingState {
+  fn update_metadata(&mut self, metadata: &TrackMetadata) -> Option<NowPlaying> {
+    let id_changed = self.item_id.zip(metadata.item_id).is_some_and(|(old, new)| old != new)
+      || self
+        .persistent_id
+        .zip(metadata.persistent_id)
+        .is_some_and(|(old, new)| old != new);
+    self.item_id = metadata.item_id;
+    self.persistent_id = metadata.persistent_id;
+
+    let current = &mut self.snapshot;
+    let title_changed = current.title != metadata.title;
+    let artist_changed = current.artist != metadata.artist;
+    let album_changed = current.album != metadata.album;
+    let text_changed = title_changed || artist_changed || album_changed;
+    // A sender can send one cover for an entire album. Without a shared album,
+    // replacing known details invalidates the cover; filling in missing text can
+    // follow a separately delivered image.
+    let same_album = !album_changed && current.album.as_ref().is_some_and(|name| !name.trim().is_empty());
+    let clear_artwork = !same_album
+      && current.artwork.is_some()
+      && (id_changed
+        || (title_changed && current.title.is_some())
+        || (artist_changed && current.artist.is_some())
+        || (album_changed && current.album.is_some()));
+    if !text_changed && !clear_artwork {
+      return None;
+    }
+    if clear_artwork {
+      current.artwork = None;
+    }
+    current.title.clone_from(&metadata.title);
+    current.artist.clone_from(&metadata.artist);
+    current.album.clone_from(&metadata.album);
+    Some(current.clone())
+  }
+}
+
 /// Process-unique artwork ids, so each image has its own `/artwork/<id>` URL.
 static NEXT_ARTWORK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -293,7 +339,7 @@ impl Drop for RingSession {
 /// Creates ring-backed sessions and notifies the bridge on lifecycle events.
 struct RingHandler {
   state: Arc<DeviceAudioState>,
-  now_playing: Arc<Mutex<NowPlaying>>,
+  now_playing: Arc<Mutex<NowPlayingState>>,
   /// Multi-select group of the sender's latest initial SETUP (attached to the next `Started`).
   group: Mutex<Option<String>>,
 }
@@ -302,7 +348,7 @@ impl RingHandler {
   fn new(state: Arc<DeviceAudioState>) -> Self {
     Self {
       state,
-      now_playing: Arc::new(Mutex::new(NowPlaying::default())),
+      now_playing: Arc::new(Mutex::new(NowPlayingState::default())),
       group: Mutex::new(None),
     }
   }
@@ -366,18 +412,8 @@ impl AudioHandler for RingHandler {
   }
 
   fn on_metadata(&self, metadata: &TrackMetadata) {
-    let snapshot = {
-      let mut now_playing = self.now_playing.lock();
-      if now_playing.title == metadata.title
-        && now_playing.artist == metadata.artist
-        && now_playing.album == metadata.album
-      {
-        return;
-      }
-      now_playing.title.clone_from(&metadata.title);
-      now_playing.artist.clone_from(&metadata.artist);
-      now_playing.album.clone_from(&metadata.album);
-      now_playing.clone()
+    let Some(snapshot) = self.now_playing.lock().update_metadata(metadata) else {
+      return;
     };
     tracing::info!(
       device_id = %self.state.device_id,
@@ -400,7 +436,7 @@ impl AudioHandler for RingHandler {
       return;
     }
     let snapshot = {
-      let mut now_playing = self.now_playing.lock();
+      let now_playing = &mut self.now_playing.lock().snapshot;
       if now_playing
         .artwork
         .as_ref()
@@ -474,7 +510,7 @@ pub struct AirPlayReceiver {
   state: Arc<DeviceAudioState>,
   server: RaopServer,
   /// Shared with the handler; read when the bridge builds Cast metadata.
-  now_playing: Arc<Mutex<NowPlaying>>,
+  now_playing: Arc<Mutex<NowPlayingState>>,
   /// True after reported volume was seeded from Cast (host path).
   volume_seeded_from_cast: AtomicBool,
 }
@@ -587,7 +623,7 @@ impl AirPlayReceiver {
 
   /// What the sender last reported as now playing.
   pub fn now_playing(&self) -> NowPlaying {
-    self.now_playing.lock().clone()
+    self.now_playing.lock().snapshot.clone()
   }
 
   /// Report a Cast-side volume change to the sender (`dvlc`) and to `GET_PARAMETER volume`.
@@ -1098,17 +1134,31 @@ mod tests {
     }
   }
 
-  /// Metadata and artwork are surfaced once per change; artwork gets a fresh id per image
-  /// and oversized images are dropped.
-  #[test]
-  fn now_playing_events_dedupe_and_bound_artwork() {
-    let (tx, mut rx) = mpsc::unbounded_channel();
+  fn now_playing_handler() -> (RingHandler, mpsc::UnboundedReceiver<AirPlaySessionEvent>) {
+    let (tx, rx) = mpsc::unbounded_channel();
     let state = Arc::new(DeviceAudioState {
       ring_slot: Mutex::new(Arc::new(PcmRing::new(2, 64))),
       event_tx: Some(tx),
       device_id: "dev-np".to_owned(),
     });
-    let handler = RingHandler::new(state);
+    (RingHandler::new(state), rx)
+  }
+
+  fn next_now_playing(rx: &mut mpsc::UnboundedReceiver<AirPlaySessionEvent>) -> NowPlaying {
+    match rx.try_recv() {
+      Ok(AirPlaySessionEvent::NowPlaying { device_id, now_playing }) => {
+        assert_eq!(device_id, "dev-np");
+        now_playing
+      },
+      other => panic!("expected NowPlaying, got {other:?}"),
+    }
+  }
+
+  /// Metadata and artwork are surfaced once per change; artwork gets a fresh id per image
+  /// and oversized images are dropped.
+  #[test]
+  fn now_playing_events_dedupe_and_bound_artwork() {
+    let (handler, mut rx) = now_playing_handler();
     let meta = TrackMetadata {
       title: Some("Song".to_owned()),
       artist: Some("Band".to_owned()),
@@ -1116,35 +1166,92 @@ mod tests {
     };
     handler.on_metadata(&meta);
     handler.on_metadata(&meta);
-    let first = match rx.try_recv() {
-      Ok(AirPlaySessionEvent::NowPlaying { device_id, now_playing }) => {
-        assert_eq!(device_id, "dev-np");
-        now_playing
-      },
-      other => panic!("expected NowPlaying, got {other:?}"),
-    };
+    let first = next_now_playing(&mut rx);
     assert_eq!(first.title.as_deref(), Some("Song"));
     assert_eq!(first.artist.as_deref(), Some("Band"));
     assert!(rx.try_recv().is_err(), "identical metadata must not re-emit");
 
     handler.on_coverart("image/jpeg", b"jpeg-1");
-    let art1 = match rx.try_recv() {
-      Ok(AirPlaySessionEvent::NowPlaying { now_playing, .. }) => now_playing.artwork.expect("artwork"),
-      other => panic!("expected artwork NowPlaying, got {other:?}"),
-    };
+    let art1 = next_now_playing(&mut rx).artwork.expect("artwork");
     assert_eq!(art1.content_type, "image/jpeg");
     handler.on_coverart("image/jpeg", b"jpeg-1");
     assert!(rx.try_recv().is_err(), "same image must not re-emit");
     handler.on_coverart("image/jpeg", b"jpeg-2");
-    let art2 = match rx.try_recv() {
-      Ok(AirPlaySessionEvent::NowPlaying { now_playing, .. }) => now_playing.artwork.expect("artwork"),
-      other => panic!("expected artwork NowPlaying, got {other:?}"),
-    };
+    let art2 = next_now_playing(&mut rx).artwork.expect("artwork");
     assert_ne!(art1.id, art2.id);
 
     handler.on_coverart("image/jpeg", &vec![0_u8; MAX_ARTWORK_BYTES + 1]);
     assert!(rx.try_recv().is_err(), "oversized artwork is dropped");
-    assert_eq!(handler.now_playing.lock().artwork.as_ref().map(|a| a.id), Some(art2.id));
+    let state = handler.now_playing.lock();
+    assert_eq!(state.snapshot.artwork.as_ref().map(|a| a.id), Some(art2.id));
+  }
+
+  #[test]
+  fn now_playing_shares_a_cover_within_an_album_and_clears_it_on_album_change() {
+    let (handler, mut rx) = now_playing_handler();
+    let mut meta = TrackMetadata {
+      title: Some("First".to_owned()),
+      album: Some("Shared album".to_owned()),
+      ..TrackMetadata::default()
+    };
+    handler.on_metadata(&meta);
+    assert!(next_now_playing(&mut rx).artwork.is_none());
+    handler.on_coverart("image/jpeg", b"cover");
+    let first = next_now_playing(&mut rx).artwork.expect("first cover");
+    handler.on_metadata(&meta);
+    assert!(rx.try_recv().is_err(), "duplicate metadata must not clear artwork");
+
+    meta.title = Some("Second".to_owned());
+    handler.on_metadata(&meta);
+    let second = next_now_playing(&mut rx);
+    assert_eq!(second.title, meta.title);
+    assert_eq!(second.artwork.expect("shared album cover").id, first.id);
+
+    handler.on_coverart("image/jpeg", b"replacement");
+    let replacement = next_now_playing(&mut rx).artwork.expect("new cover before title");
+    meta.title = Some("Third".to_owned());
+    handler.on_metadata(&meta);
+    assert_eq!(next_now_playing(&mut rx).artwork.expect("new cover").id, replacement.id);
+
+    meta.album = Some("Different album".to_owned());
+    handler.on_metadata(&meta);
+    assert!(next_now_playing(&mut rx).artwork.is_none());
+    assert!(handler.now_playing.lock().snapshot.artwork.is_none());
+
+    handler.on_coverart("image/jpeg", b"cover");
+    let with_cover = next_now_playing(&mut rx);
+    assert_eq!(with_cover.title, meta.title);
+    assert_eq!(with_cover.artwork.expect("resent album cover").body, first.body);
+  }
+
+  #[test]
+  fn now_playing_keeps_early_art_and_distinguishes_identically_named_tracks() {
+    let (handler, mut rx) = now_playing_handler();
+    handler.on_coverart("image/jpeg", b"first");
+    let first = next_now_playing(&mut rx).artwork.expect("early cover");
+    let mut meta = TrackMetadata {
+      title: Some("Intro".to_owned()),
+      persistent_id: Some(1),
+      ..TrackMetadata::default()
+    };
+    handler.on_metadata(&meta);
+    assert_eq!(next_now_playing(&mut rx).artwork.expect("first cover").id, first.id);
+
+    meta.persistent_id = Some(2);
+    handler.on_metadata(&meta);
+    assert!(next_now_playing(&mut rx).artwork.is_none());
+
+    meta.title = None;
+    meta.persistent_id = Some(3);
+    handler.on_metadata(&meta);
+    assert!(next_now_playing(&mut rx).title.is_none());
+    handler.on_coverart("image/jpeg", b"third");
+    let third = next_now_playing(&mut rx).artwork.expect("new cover before title");
+    meta.title = Some("Finale".to_owned());
+    handler.on_metadata(&meta);
+    let complete = next_now_playing(&mut rx);
+    assert_eq!(complete.title, meta.title);
+    assert_eq!(complete.artwork.expect("third cover").id, third.id);
   }
 
   #[test]

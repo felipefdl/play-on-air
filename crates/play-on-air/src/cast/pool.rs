@@ -448,6 +448,64 @@ pub(crate) fn reconnect_backoff_delay(attempt: u32, jitter_seed: u64) -> Duratio
 /// Shared slot so the pool can force-close the active relay during `remove`.
 type SharedRelaySlot = Arc<StdMutex<Option<CastRelayShutdown>>>;
 
+/// The latest track belongs on any recovery LOAD, even if its in-place update could not
+/// be sent. Keep delivery state with that request across a multizone hand-off.
+#[derive(Debug)]
+struct LoadedMedia {
+  request: MediaLoadRequest,
+  update: MetadataUpdate,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MetadataUpdate {
+  Current,
+  Pending,
+  /// A write failed. Allow one more attempt when the worker is idle.
+  Retry,
+  /// The socket accepted the write, not necessarily the receiver. Correlate late errors.
+  Sent(u32),
+  /// Rejected or out of attempts. A new sender event can still request the same track.
+  Failed,
+}
+
+impl LoadedMedia {
+  fn queue(&mut self, track: CastTrack) {
+    if self.request.track != track || self.update == MetadataUpdate::Failed {
+      self.request.track = track;
+      self.update = MetadataUpdate::Pending;
+    }
+  }
+
+  fn send_pending<E>(
+    &mut self,
+    send: impl FnOnce(&MediaLoadRequest) -> std::result::Result<u32, E>,
+  ) -> std::result::Result<(), E> {
+    if !matches!(self.update, MetadataUpdate::Pending | MetadataUpdate::Retry) {
+      return Ok(());
+    }
+    match send(&self.request) {
+      Ok(id) => {
+        self.update = MetadataUpdate::Sent(id);
+        Ok(())
+      },
+      Err(err) => {
+        self.update = if self.update == MetadataUpdate::Retry {
+          MetadataUpdate::Failed
+        } else {
+          MetadataUpdate::Retry
+        };
+        Err(err)
+      },
+    }
+  }
+
+  fn reject(&mut self, request_id: u32) {
+    if self.update == MetadataUpdate::Sent(request_id) {
+      self.update = MetadataUpdate::Failed;
+    }
+  }
+}
+
 /// Commands processed on a per-device Cast worker thread.
 enum CastWorkerCmd {
   /// Update host / hostname / port (re-resolve path may change after mDNS refresh).
@@ -500,14 +558,14 @@ enum CastWorkerCmd {
   },
   /// Release the active session (and its LOAD request) without a Cast STOP.
   TakeSession {
-    reply: SyncSender<Option<(ActiveCastSession, Option<MediaLoadRequest>)>>,
+    reply: SyncSender<Option<(ActiveCastSession, LoadedMedia)>>,
   },
   /// Take over a session that already plays on this worker's host, as receiver app session
   /// `session_id` (its transport is looked up on the host).
   Adopt {
     session: ActiveCastSession,
     session_id: String,
-    load: Option<MediaLoadRequest>,
+    load: LoadedMedia,
     reply: SyncSender<Result<()>>,
   },
   /// Exit the worker loop and drop the Cast device.
@@ -792,13 +850,7 @@ impl CastPool {
     }
   }
 
-  fn adopt(
-    &self,
-    key: &str,
-    session: ActiveCastSession,
-    session_id: String,
-    load: Option<MediaLoadRequest>,
-  ) -> Result<()> {
+  fn adopt(&self, key: &str, session: ActiveCastSession, session_id: String, load: LoadedMedia) -> Result<()> {
     let tx = self.cmd_tx(key)?;
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     tx.send(CastWorkerCmd::Adopt {
@@ -1092,8 +1144,8 @@ struct WorkerState {
   next_probe_at: Instant,
   /// Shared relay shutdown slot (pool `remove` force-closes).
   relay_slot: SharedRelaySlot,
-  /// Last successful LOAD request (for internal re-LOAD recovery).
-  last_load: Option<MediaLoadRequest>,
+  /// Installed only alongside a successful LOAD or adoption.
+  last_load: Option<LoadedMedia>,
   /// When the last LOAD command was applied (rollover guard).
   last_load_at: Option<Instant>,
   /// Already attempted one internal re-LOAD for the current trouble episode.
@@ -1268,7 +1320,7 @@ fn worker_main(
         }
       },
       CastWorkerCmd::Load { request, reply, abandoned } => {
-        let load_result = state.with_hard_deadline(|s| s.handle_load(&request, &abandoned));
+        let load_result = state.with_hard_deadline(|s| s.handle_load(request, &abandoned));
         // If the caller already abandoned, never deliver Ok (and ensure no active).
         let deliver = if abandoned.load(Ordering::Acquire) {
           if state.active.is_some() {
@@ -1315,7 +1367,7 @@ fn worker_main(
         drop(reply.send(result));
       },
       CastWorkerCmd::MediaStatus { reply } => {
-        let result = state.with_hard_deadline(|s| s.handle_media_status());
+        let result = state.with_hard_deadline(WorkerState::handle_media_status);
         drop(reply.send(result));
       },
       CastWorkerCmd::StopBestEffort { reply } => {
@@ -1419,6 +1471,9 @@ impl WorkerState {
       self.next_probe_at = Instant::now() + HEARTBEAT_INTERVAL;
       self.check_ownership();
     }
+    // Status replies can supply a missing item id. Never delay a PLAY/PAUSE reply to
+    // send metadata, or issue a new probe solely for this purpose.
+    self.send_pending_metadata();
   }
 
   fn drop_device(&mut self) {
@@ -1433,6 +1488,7 @@ impl WorkerState {
 
   fn clear_active_session(&mut self) {
     self.active = None;
+    self.last_load = None;
     self.active_since = None;
     self.ownership_loss_streak = 0;
     self.buffering_streak = 0;
@@ -1460,6 +1516,7 @@ impl WorkerState {
     {
       return;
     }
+    self.note_queue_item(entry);
     if let Some(kind) = self.remote.observe_player(entry.player_state, Instant::now()) {
       self.emit_remote(kind);
     }
@@ -1484,43 +1541,84 @@ impl WorkerState {
     }
   }
 
-  /// Send the new now-playing metadata as a `QUEUE_UPDATE` of the playing item.
-  fn handle_update_metadata(&mut self, track: CastTrack) {
-    let Some(load) = self.last_load.as_mut() else {
+  /// A receiver may omit `currentItemId` from LOAD and supply it later. Partial status
+  /// updates must not erase it, or let another session's item become our target.
+  fn note_queue_item(&mut self, entry: &rust_cast::channels::media::StatusEntry) {
+    let (Some(session), Some(load)) = (&mut self.active, &self.last_load) else {
       return;
     };
-    if load.track == track {
+    if entry.media_session_id != session.media_session_id {
       return;
     }
-    load.track = track;
-    let Some(session) = &self.active else {
+    if entry.player_state == rust_cast::channels::media::PlayerState::Idle
+      || entry
+        .media
+        .as_ref()
+        .is_some_and(|media| media.content_id != load.request.content_url)
+    {
+      session.queue_item_id = None;
+      return;
+    }
+    if let Some(item_id) = entry.current_item_id.map(i32::from)
+      && session.queue_item_id != Some(item_id)
+    {
+      session.queue_item_id = Some(item_id);
+      tracing::debug!(
+        device_id = %self.device_id,
+        media_session_id = session.media_session_id,
+        item_id,
+        "Cast status supplied queue item id"
+      );
+    }
+  }
+
+  fn handle_update_metadata(&mut self, track: CastTrack) {
+    let (Some(load), Some(session)) = (&mut self.last_load, &self.active) else {
+      return;
+    };
+    load.queue(track);
+    if session.queue_item_id.is_none() && load.update == MetadataUpdate::Pending {
+      tracing::debug!(
+        device_id = %self.device_id,
+        media_session_id = session.media_session_id,
+        "Cast metadata pending until status reports a queue item id"
+      );
+    }
+    self.send_pending_metadata();
+  }
+
+  fn send_pending_metadata(&mut self) {
+    let (Some(load), Some(session), Some(device)) = (&mut self.last_load, &self.active, &self.device) else {
       return;
     };
     let Some(item_id) = session.queue_item_id else {
-      tracing::debug!(
-        device_id = %self.device_id,
-        "Cast LOAD reported no queue item id; metadata applies on the next LOAD"
-      );
       return;
     };
-    let (Some(device), Some(request)) = (self.device.as_ref(), self.last_load.as_ref()) else {
+    if self.ownership_stand_down.load(Ordering::Acquire) {
       return;
-    };
+    }
     let media_session_id = session.media_session_id;
-    let request_id = device.message_manager.generate_request_id().get();
-    let body = request.queue_update_payload(request_id, media_session_id, item_id);
-    let message = rust_cast::message_manager::CastMessage {
-      namespace: MEDIA_NAMESPACE.to_owned(),
-      source: "sender-0".to_owned(),
-      destination: session.transport_id.clone(),
-      payload: rust_cast::message_manager::CastMessagePayload::String(body.to_string()),
-    };
-    // The MEDIA_STATUS reply is left for the idle drain (it also feeds play/pause attribution).
-    match device.message_manager.send(message) {
-      Ok(()) => {
-        tracing::debug!(device_id = %self.device_id, media_session_id, item_id, "Cast metadata QUEUE_UPDATE sent");
-      },
-      Err(err) => tracing::debug!(device_id = %self.device_id, error = %err, "Cast metadata QUEUE_UPDATE failed"),
+    let result = load.send_pending(|request| {
+      let request_id = device.message_manager.generate_request_id().get();
+      let body = request.queue_update_payload(request_id, media_session_id, item_id);
+      device.message_manager.send(rust_cast::message_manager::CastMessage {
+        namespace: MEDIA_NAMESPACE.to_owned(),
+        source: "sender-0".to_owned(),
+        destination: session.transport_id.clone(),
+        payload: rust_cast::message_manager::CastMessagePayload::String(body.to_string()),
+      })?;
+      tracing::debug!(
+        device_id = %self.device_id, media_session_id, item_id, request_id,
+        title = ?request.track.title, artwork = request.track.image_url.is_some(),
+        "Cast metadata QUEUE_UPDATE sent"
+      );
+      Ok::<_, rust_cast::errors::Error>(request_id)
+    });
+    if let Err(err) = result {
+      tracing::debug!(
+        device_id = %self.device_id, media_session_id, item_id, error = %err,
+        retry = (load.update == MetadataUpdate::Retry), "Cast metadata QUEUE_UPDATE failed"
+      );
     }
   }
 
@@ -1794,7 +1892,7 @@ impl WorkerState {
       let mut parse_warn: Option<String> = None;
       // Latest status wins: earlier ones in the same drain are superseded.
       let our_session = self.active.as_ref().map(|s| s.media_session_id);
-      let mut media_entry = None;
+      let mut media_entry: Option<rust_cast::channels::media::StatusEntry> = None;
       let mut receiver_volume = None;
 
       for _ in 0..UNSOLICITED_DRAIN_LIMIT {
@@ -1810,8 +1908,31 @@ impl WorkerState {
           },
           Ok(rust_cast::ChannelMessage::Media(rust_cast::channels::media::MediaResponse::Status(status))) => {
             tracing::debug!(device_id = %self.device_id, ?status, "Cast unsolicited media status");
-            if let Some(entry) = status.entries.into_iter().find(|e| Some(e.media_session_id) == our_session) {
+            if let Some(mut entry) = status.entries.into_iter().find(|e| Some(e.media_session_id) == our_session) {
+              // A later partial status in this drain can omit the id we just learned.
+              if let Some(previous) = media_entry
+                && previous.player_state != rust_cast::channels::media::PlayerState::Idle
+              {
+                entry.current_item_id = entry.current_item_id.or(previous.current_item_id);
+                entry.media = entry.media.or(previous.media);
+              }
               media_entry = Some(entry);
+            }
+          },
+          Ok(rust_cast::ChannelMessage::Media(response)) => {
+            use rust_cast::channels::media::MediaResponse;
+            tracing::debug!(device_id = %self.device_id, ?response, "Cast unsolicited media response");
+            let request_id = match response {
+              MediaResponse::InvalidRequest(err) => Some(err.request_id),
+              MediaResponse::InvalidPlayerState(err) => Some(err.request_id),
+              MediaResponse::Status(_)
+              | MediaResponse::LoadCancelled(_)
+              | MediaResponse::LoadFailed(_)
+              | MediaResponse::Error(_)
+              | MediaResponse::NotImplemented(..) => None,
+            };
+            if let (Some(load), Some(id)) = (&mut self.last_load, request_id) {
+              load.reject(id);
             }
           },
           Ok(rust_cast::ChannelMessage::Receiver(rust_cast::channels::receiver::ReceiverResponse::Status(status))) => {
@@ -1972,17 +2093,17 @@ impl WorkerState {
   }
 
   fn try_internal_reload(&mut self) -> bool {
-    let Some(request) = self.last_load.clone() else {
+    let Some(load) = &self.last_load else {
       tracing::debug!(device_id = %self.device_id, "Cast recover re-LOAD skipped: no last load params");
       return false;
     };
     tracing::info!(
       device_id = %self.device_id,
-      url = %request.content_url,
+      url = %load.request.content_url,
       "Cast recoverable IDLE/buffering; attempting internal re-LOAD"
     );
     let not_abandoned = AtomicBool::new(false);
-    match self.handle_load(&request, &not_abandoned) {
+    match self.handle_load(load.request.clone(), &not_abandoned) {
       Ok(_session) => {
         tracing::info!(device_id = %self.device_id, "Cast media recovered via internal re-LOAD");
         if let Some(tx) = &self.media_recovered
@@ -2080,6 +2201,8 @@ impl WorkerState {
             media_session_id,
             player_state = %e.player_state,
             idle_reason = ?e.idle_reason,
+            item_id = ?e.current_item_id,
+            metadata = ?e.media.as_ref().and_then(|media| media.metadata.as_ref()),
             buffering,
             "Cast ownership media status"
           );
@@ -2142,12 +2265,11 @@ impl WorkerState {
     }
   }
 
-  fn handle_load(&mut self, request: &MediaLoadRequest, abandoned: &AtomicBool) -> Result<ActiveCastSession> {
-    self.last_load = Some(request.clone());
+  fn handle_load(&mut self, request: MediaLoadRequest, abandoned: &AtomicBool) -> Result<ActiveCastSession> {
     self.last_load_at = Some(Instant::now());
     let media = request.to_media();
     match self.load_once(&media) {
-      Ok(session) => self.commit_load_session(session, &media.content_id, abandoned),
+      Ok(session) => self.commit_load_session(session, request, abandoned),
       Err(err) => {
         if abandoned.load(Ordering::Acquire) {
           return Err(Error::Cast(format!(
@@ -2189,7 +2311,7 @@ impl WorkerState {
           );
           retry_err
         })?;
-        self.commit_load_session(session, &media.content_id, abandoned)
+        self.commit_load_session(session, request, abandoned)
       },
     }
   }
@@ -2198,7 +2320,7 @@ impl WorkerState {
   fn commit_load_session(
     &mut self,
     session: ActiveCastSession,
-    content_url: &str,
+    request: MediaLoadRequest,
     abandoned: &AtomicBool,
   ) -> Result<ActiveCastSession> {
     match load_commit_decision(abandoned.load(Ordering::Acquire)) {
@@ -2230,9 +2352,15 @@ impl WorkerState {
           device_id = %self.device_id,
           transport_id = %session.transport_id,
           media_session_id = session.media_session_id,
-          url = %content_url,
+          url = %request.content_url,
           "warm Cast load"
         );
+        tracing::debug!(
+          device_id = %self.device_id, media_session_id = session.media_session_id,
+          item_id = ?session.queue_item_id, title = ?request.track.title,
+          artwork = request.track.image_url.is_some(), "Cast LOAD metadata"
+        );
+        self.last_load = Some(LoadedMedia { request, update: MetadataUpdate::Current });
         Ok(session)
       },
     }
@@ -2369,9 +2497,13 @@ impl WorkerState {
   }
 
   /// Release the active session to another worker: no Cast STOP, probes stand down.
-  fn handle_take_session(&mut self) -> Option<(ActiveCastSession, Option<MediaLoadRequest>)> {
-    let session = self.active.clone()?;
-    let load = self.last_load.clone();
+  fn handle_take_session(&mut self) -> Option<(ActiveCastSession, LoadedMedia)> {
+    let session = self.active.take()?;
+    let mut load = self.last_load.take()?;
+    // Request ids belong to this connection, not the new host.
+    if matches!(load.update, MetadataUpdate::Sent(_)) {
+      load.update = MetadataUpdate::Current;
+    }
     self.clear_active_session();
     self.ownership_stand_down.store(true, Ordering::Release);
     tracing::info!(
@@ -2389,16 +2521,11 @@ impl WorkerState {
   /// `GET_STATUS` for the (possibly renumbered) media session. A move gives the app a new
   /// transport on the new host; a message to the old one makes the receiver close the
   /// connection. A failed read drops the connection so the next command reconnects.
-  fn handle_adopt(
-    &mut self,
-    session: &ActiveCastSession,
-    session_id: &str,
-    load: Option<MediaLoadRequest>,
-  ) -> Result<()> {
+  fn handle_adopt(&mut self, session: &ActiveCastSession, session_id: &str, load: LoadedMedia) -> Result<()> {
     if self.device.is_none() {
       self.ensure_connected(true)?;
     }
-    let adopted = match self.read_adopted_session(session, session_id) {
+    let adopted = match self.read_adopted_session(session_id) {
       Ok(adopted) => adopted,
       Err(err) => {
         self.drop_device();
@@ -2415,14 +2542,14 @@ impl WorkerState {
       media_session_id = adopted.media_session_id,
       "Cast media session adopted on session host"
     );
-    self.last_load = load;
+    self.last_load = Some(load);
     self.last_load_at = Some(Instant::now());
     self.set_active_session(adopted);
     Ok(())
   }
 
   /// Wire half of [`Self::handle_adopt`]: find, join, and read the moved media session.
-  fn read_adopted_session(&self, session: &ActiveCastSession, session_id: &str) -> Result<ActiveCastSession> {
+  fn read_adopted_session(&self, session_id: &str) -> Result<ActiveCastSession> {
     let device = self
       .device
       .as_ref()
@@ -2440,16 +2567,7 @@ impl WorkerState {
       .media
       .get_status(app.transport_id.as_str(), None)
       .map_err(|err| Error::Cast(format!("adopt media status: {err}")))?;
-    let entry = status
-      .entries
-      .first()
-      .ok_or_else(|| Error::Cast("adopt: host reports no media session".to_owned()))?;
-    Ok(ActiveCastSession {
-      transport_id: app.transport_id.clone(),
-      session_id: app.session_id.clone(),
-      media_session_id: entry.media_session_id,
-      queue_item_id: entry.current_item_id.map(i32::from).or(session.queue_item_id),
-    })
+    media_session_from_status(app.transport_id.clone(), app.session_id.clone(), &status)
   }
 
   fn handle_set_volume(&mut self, level: f32) -> Result<()> {
@@ -2624,6 +2742,7 @@ impl WorkerState {
       .media
       .pause(transport_id.as_str(), media_session_id)
       .map_err(|err| Error::Cast(format!("warm pause: {err}")))?;
+    self.note_queue_item(&entry);
     let playback = MediaPlayback::from(&entry);
     tracing::info!(
       device_id = %self.device_id,
@@ -2638,7 +2757,7 @@ impl WorkerState {
   }
 
   /// `MEDIA_STATUS` of the active media session (diagnostics after a PAUSE).
-  fn handle_media_status(&self) -> Result<MediaPlayback> {
+  fn handle_media_status(&mut self) -> Result<MediaPlayback> {
     let Some((transport_id, media_session_id)) =
       self.active.as_ref().map(|s| (s.transport_id.clone(), s.media_session_id))
     else {
@@ -2652,12 +2771,13 @@ impl WorkerState {
       .media
       .get_status(transport_id.as_str(), Some(media_session_id))
       .map_err(|err| Error::Cast(format!("warm media status: {err}")))?;
-    status
+    let entry = status
       .entries
       .iter()
       .find(|entry| entry.media_session_id == media_session_id)
-      .map(MediaPlayback::from)
-      .ok_or_else(|| Error::Cast("media status has no entry for our media session".to_owned()))
+      .ok_or_else(|| Error::Cast("media status has no entry for our media session".to_owned()))?;
+    self.note_queue_item(entry);
+    Ok(MediaPlayback::from(entry))
   }
 
   fn handle_play(&mut self) -> Result<()> {
@@ -2682,12 +2802,11 @@ impl WorkerState {
         return Err(Error::Cast(format!("warm play connect {dest}: {err}")));
       }
     }
-    drop(
-      device
-        .media
-        .play(transport_id.as_str(), media_session_id)
-        .map_err(|err| Error::Cast(format!("warm play: {err}")))?,
-    );
+    let entry = device
+      .media
+      .play(transport_id.as_str(), media_session_id)
+      .map_err(|err| Error::Cast(format!("warm play: {err}")))?;
+    self.note_queue_item(&entry);
     tracing::debug!(
       device_id = %self.device_id,
       media_session_id,
@@ -2968,6 +3087,37 @@ mod tests {
   use super::*;
   use crate::cast::CastStreamKind;
   use std::time::Instant;
+
+  #[test]
+  fn metadata_retries_one_write_failure_and_ignores_stale_rejections() {
+    let mut load = LoadedMedia {
+      request: MediaLoadRequest::flac("http://localhost/stream", CastStreamKind::Live),
+      update: MetadataUpdate::Current,
+    };
+    let track = CastTrack {
+      title: Some("Second".to_owned()),
+      ..CastTrack::default()
+    };
+    load.queue(track.clone());
+    assert_eq!(load.send_pending(|_| Err("offline")), Err("offline"));
+    let mut sent = None;
+    load
+      .send_pending(|request| {
+        sent = Some(request.track.clone());
+        Ok::<_, &str>(10)
+      })
+      .unwrap();
+    assert_eq!(sent.as_ref(), Some(&track));
+    load.reject(9);
+    load.queue(track.clone());
+    load.send_pending::<()>(|_| panic!("duplicate send")).unwrap();
+    load.reject(10);
+    load.send_pending::<()>(|_| panic!("must not loop on rejection")).unwrap();
+    load.queue(track);
+    assert_eq!(load.send_pending(|_| Err("offline")), Err("offline"));
+    assert_eq!(load.send_pending(|_| Err("offline")), Err("offline"));
+    load.send_pending::<()>(|_| panic!("must not loop on write failure")).unwrap();
+  }
 
   fn app(
     app_id: &str,

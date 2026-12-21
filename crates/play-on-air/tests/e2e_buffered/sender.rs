@@ -214,6 +214,20 @@ impl Sender {
     assert_eq!(status, 200, "FLUSHBUFFERED");
   }
 
+  /// Change tracks, or send the cover separately, without a new audio timeline.
+  pub(crate) async fn now_playing(&mut self, title: &str, cover: Option<&[u8]>) {
+    let mut params = dict([("title", plist::Value::String(title.to_owned()))]);
+    if let Some(bytes) = cover {
+      drop(params.insert("artworkData".into(), plist::Value::Data(bytes.to_vec())));
+    }
+    let command = dict([
+      ("type", plist::Value::String("updateMRNowPlayingInfo".into())),
+      ("params", plist::Value::Dictionary(params)),
+    ]);
+    let reply = self.control.request_to("POST", "/command", Some(&command)).await;
+    assert_eq!(reply.status, 200, "updateMRNowPlayingInfo");
+  }
+
   /// `TEARDOWN` the whole session.
   pub(crate) async fn teardown(&mut self) {
     let status = self.control("TEARDOWN", None).await;
@@ -314,13 +328,17 @@ impl Response {
 
 impl Control {
   async fn request(&mut self, method: &str, rtsp_port: u16, body: Option<&plist::Dictionary>) -> Response {
+    self.request_to(method, &format!("rtsp://127.0.0.1/{rtsp_port}"), body).await
+  }
+
+  async fn request_to(&mut self, method: &str, target: &str, body: Option<&plist::Dictionary>) -> Response {
     let mut payload = Vec::new();
     if let Some(dict) = body {
       plist::to_writer_binary(&mut payload, dict).expect("encode plist");
     }
     let cseq = self.cseq;
     self.cseq = self.cseq.wrapping_add(1);
-    let mut head = format!("{method} rtsp://127.0.0.1/{rtsp_port} RTSP/1.0\r\nCSeq: {cseq}\r\n");
+    let mut head = format!("{method} {target} RTSP/1.0\r\nCSeq: {cseq}\r\n");
     if !payload.is_empty() {
       head.push_str("Content-Type: application/x-apple-binary-plist\r\n");
     }

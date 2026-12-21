@@ -1,7 +1,7 @@
 //! Fake Google Cast device: Cast v2 over TLS on localhost plus a FLAC stream consumer.
 //!
 //! Accepts the control-plane traffic the warm Cast pool sends (CONNECT, PING,
-//! `GET_STATUS`, LAUNCH, LOAD, PAUSE, PLAY, STOP, `SET_VOLUME`, multizone
+//! `GET_STATUS`, LAUNCH, LOAD, `QUEUE_UPDATE`, PAUSE, PLAY, STOP, `SET_VOLUME`, multizone
 //! `SET_PLAYBACK_DEVICES`) and answers with `RECEIVER_STATUS` / `MEDIA_STATUS` / `PONG` /
 //! `PLAYBACK_SESSION_UPDATED` (the session "moves" to a group endpoint on this same port and,
 //! like a real move, its app gets a new transport id; a media message to any other transport
@@ -278,12 +278,13 @@ fn handle(shared: &Arc<Shared>, message: &CastMessage) -> Option<Vec<CastMessage
       state.media_session_id = state.media_session_id.saturating_add(1);
       "PLAYING".clone_into(&mut state.player_state);
       state.content_id = Some(url.clone());
-      let status = media_status(&state, request_id);
+      // Some receivers supply the queue item only in a later MEDIA_STATUS.
+      let status = media_status(&state, request_id, None);
       drop(state);
       start_consumer(shared, &url);
       vec![reply(NS_MEDIA, status)]
     },
-    (NS_MEDIA, "GET_STATUS" | "PAUSE" | "PLAY" | "STOP") => {
+    (NS_MEDIA, "GET_STATUS" | "QUEUE_UPDATE" | "PAUSE" | "PLAY" | "STOP") => {
       let mut state = shared.state.lock();
       match kind.as_str() {
         "PAUSE" => "PAUSED".clone_into(&mut state.player_state),
@@ -291,7 +292,7 @@ fn handle(shared: &Arc<Shared>, message: &CastMessage) -> Option<Vec<CastMessage
         "STOP" => "IDLE".clone_into(&mut state.player_state),
         _ => {},
       }
-      let status = media_status(&state, request_id);
+      let status = media_status(&state, request_id, Some(17));
       drop(state);
       if kind == "STOP" {
         stop_consumers(shared);
@@ -348,12 +349,13 @@ fn receiver_status(state: &DeviceState, request_id: u64) -> Value {
   })
 }
 
-fn media_status(state: &DeviceState, request_id: u64) -> Value {
+fn media_status(state: &DeviceState, request_id: u64, current_item_id: Option<u16>) -> Value {
   let entries = state.content_id.as_ref().map_or_else(
     || json!([]),
     |content_id| {
       json!([{
         "mediaSessionId": state.media_session_id,
+        "currentItemId": current_item_id,
         "playbackRate": 1.0,
         "playerState": state.player_state,
         "currentTime": 0.0,
