@@ -181,8 +181,7 @@ pub fn parse_set_playback_devices_reply(payload: &str, request_id: u32) -> Optio
       failed_devices: value
         .get("failedDevices")
         .and_then(Value::as_array)
-        .map(|ids| ids.iter().filter_map(Value::as_str).map(normalize_device_id).collect())
-        .unwrap_or_default(),
+        .map_or_default(|ids| ids.iter().filter_map(Value::as_str).map(normalize_device_id).collect()),
       endpoint: value.get("sessionEndpoint").and_then(parse_endpoint),
     })),
     "INVALID_REQUEST" => {

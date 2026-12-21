@@ -719,7 +719,7 @@ const MDNS_RECV_POLL: Duration = Duration::from_millis(250);
 
 #[cfg(target_os = "linux")]
 fn run_browse_session(registry: &DeviceRegistry, shutdown: &watch::Receiver<bool>) -> Result<()> {
-  use mdns_sd::{ServiceDaemon, ServiceEvent};
+  use mdns_sd::{RecvTimeoutError, ServiceDaemon, ServiceEvent};
 
   let daemon = ServiceDaemon::new()
     .map_err(|err| Error::Discovery(format!("mdns-sd daemon failed (need host network / multicast UDP): {err}")))?;
@@ -731,7 +731,6 @@ fn run_browse_session(registry: &DeviceRegistry, shutdown: &watch::Receiver<bool
   let mut ignored_groups = HashSet::new();
 
   while !*shutdown.borrow() {
-    // flume RecvTimeoutError: Timeout keeps the loop (shutdown poll); other = end.
     match receiver.recv_timeout(MDNS_RECV_POLL) {
       Ok(ServiceEvent::ServiceResolved(resolved)) => {
         let device = match cast_service_from_mdns_resolved(resolved.as_ref()) {
@@ -782,16 +781,10 @@ fn run_browse_session(registry: &DeviceRegistry, shutdown: &watch::Receiver<bool
         tracing::warn!(%ty, "mdns-sd search stopped");
         break;
       },
-      // SearchStarted / ServiceFound / future non_exhaustive variants.
-      Ok(_) => {},
-      Err(err) => {
-        // Discriminate without depending on flume types in our crate surface.
-        let msg = err.to_string();
-        if msg.contains("disconnect") || msg.contains("Disconnect") {
-          tracing::warn!(error = %err, "mdns-sd browse channel disconnected");
-          break;
-        }
-        // Timeout: loop and re-check shutdown.
+      Ok(_) | Err(RecvTimeoutError::Timeout) => {},
+      Err(err @ RecvTimeoutError::Disconnected) => {
+        tracing::warn!(error = %err, "mdns-sd browse channel disconnected");
+        break;
       },
     }
   }
@@ -802,35 +795,28 @@ fn run_browse_session(registry: &DeviceRegistry, shutdown: &watch::Receiver<bool
   Ok(())
 }
 
-/// Instance label from a full mDNS name (`Name._googlecast._tcp.local.`).
-#[cfg(target_os = "linux")]
-fn instance_from_mdns_fullname(fullname: &str) -> &str {
-  fullname
-    .split("._googlecast._tcp")
-    .next()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .unwrap_or(fullname)
-}
-
 /// Classify a resolved mDNS service into a Cast [`Device`] or an ignored dynamic group.
 ///
 /// Host: IPv4 preferred (same /24 as this host first), else IPv6 with its scope id;
 /// see [`crate::net::select_cast_addr`].
 #[cfg(target_os = "linux")]
 fn cast_service_from_mdns_resolved(resolved: &mdns_sd::ResolvedService) -> CastService {
-  let props = resolved.get_properties();
-  let id = props
-    .get("id")
-    .map(|p| p.val_str().to_owned())
+  let unescaped = mdns_sd::instance_name_unescaped(resolved.get_fullname());
+  let instance = match unescaped.trim() {
+    "" => resolved.get_fullname().to_owned(),
+    trimmed if trimmed.len() == unescaped.len() => unescaped,
+    trimmed => trimmed.to_owned(),
+  };
+  let id = resolved
+    .get_property_val_str("id")
     .filter(|s| !s.is_empty())
-    .unwrap_or_else(|| instance_from_mdns_fullname(resolved.get_fullname()).to_owned());
-  let name = props
-    .get("fn")
-    .map(|p| p.val_str().to_owned())
+    .unwrap_or(&instance)
+    .to_owned();
+  let name = resolved
+    .get_property_val_str("fn")
     .filter(|s| !s.is_empty())
-    .unwrap_or_else(|| instance_from_mdns_fullname(resolved.get_fullname()).replace('-', " "));
-  let model = props.get("md").map(|p| p.val_str().to_owned()).unwrap_or_default();
+    .map_or_else(|| instance.replace('-', " "), str::to_owned);
+  let model = resolved.get_property_val_str("md").map_or_default(str::to_owned);
   let hostname = resolved.get_hostname().trim_end_matches('.').to_owned();
   let mut candidates: Vec<std::net::SocketAddr> = resolved
     .get_addresses()
@@ -857,9 +843,8 @@ fn cast_service_from_mdns_resolved(resolved: &mdns_sd::ResolvedService) -> CastS
     let p = resolved.get_port();
     if p == 0 { 8009 } else { p }
   };
-  let instance = instance_from_mdns_fullname(resolved.get_fullname()).to_owned();
   let device = Device::new(id, name, host, hostname, port, instance).with_model(model);
-  classify_cast_service(device, props.get("ca").map(mdns_sd::TxtProperty::val_str))
+  classify_cast_service(device, resolved.get_property_val_str("ca"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,6 +994,21 @@ Lookup dual._googlecast._tcp.local.
 ";
     let info = parse_lookup_output(out).expect("lookup");
     assert_eq!(info.address.as_deref(), Some("10.0.0.5"));
+  }
+
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn mdns_identity_falls_back_to_the_unescaped_instance() {
+    let service =
+      mdns_sd::ServiceInfo::new(GOOGLECAST_MDNS_TYPE, r"Den.A\B-Speaker", "cast.local.", "192.0.2.8", 8009, None)
+        .expect("valid Cast service")
+        .as_resolved_service();
+    let CastService::Device(device) = cast_service_from_mdns_resolved(&service) else {
+      panic!("expected a speaker");
+    };
+    assert_eq!(device.instance, r"Den.A\B-Speaker");
+    assert_eq!(device.id, device.instance);
+    assert_eq!(device.name, r"Den.A\B Speaker");
   }
 
   #[test]

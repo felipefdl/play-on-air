@@ -14,9 +14,21 @@ no-default-features = false
 feature-depth = 1
 
 [advisories]
-# cargo-deny 0.20+: vulnerabilities always error; configure unmaintained/yanked/unsound.
+# cargo-deny 0.21+ supports expiring exceptions scoped to a direct dependent.
 # Docs: https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
-ignore = []
+# flacenc 0.5.1 only uses heapless::Vec of primitive numbers. Remove these
+# exceptions when the encoder ships https://github.com/yotarok/flacenc-rs/pull/264.
+ignore = [
+  { id = "RUSTSEC-2026-0574", allow = ["flacenc@0.5.1"], expiry = "2027-01-20", reason = "No FindMutView" },
+  { id = "RUSTSEC-2026-0575", allow = ["flacenc@0.5.1"], expiry = "2027-01-20", reason = "No SPSC queue" },
+  { id = "RUSTSEC-2026-0576", allow = ["flacenc@0.5.1"], expiry = "2027-01-20", reason = "No IndexMap" },
+  { id = "RUSTSEC-2026-0577", allow = ["flacenc@0.5.1"], expiry = "2027-01-20", reason = "Numeric elements cannot panic on drop" },
+  { id = "RUSTSEC-2026-0578", allow = ["flacenc@0.5.1"], expiry = "2027-01-20", reason = "No SortedLinkedList" },
+  { id = "RUSTSEC-2026-0579", allow = ["flacenc@0.5.1"], expiry = "2027-01-20", reason = "No Deque" },
+  { id = "RUSTSEC-2026-0580", allow = ["flacenc@0.5.1"], expiry = "2027-01-20", reason = "No Treiber stack" },
+  { id = "RUSTSEC-2026-0581", allow = ["flacenc@0.5.1"], expiry = "2027-01-20", reason = "No Deque" },
+  { id = "RUSTSEC-2026-0582", allow = ["flacenc@0.5.1"], expiry = "2027-01-20", reason = "No IndexMap" },
+]
 yanked = "deny"
 unmaintained = "workspace"
 unsound = "all"

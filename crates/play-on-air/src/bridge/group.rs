@@ -902,8 +902,7 @@ mod tests {
         .groups
         .lock()
         .get(GROUP)
-        .map(|group| group.cast_members.clone())
-        .unwrap_or_default()
+        .map_or_default(|group| group.cast_members.clone())
     }
 
     async fn stop(self) {

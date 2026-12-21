@@ -24,7 +24,7 @@ allow-indexing-slicing-in-tests = true
 
 # Docs: crate-level rustdoc enforced via missing_docs = deny on public items.
 missing-docs-in-crate-items = true
-msrv = "1.99.1"
+msrv = "1.100.1"
 
 disallowed-methods = [
   { path = "std::env::set_var", reason = "process-wide env mutation is racy; inject config instead" },
@@ -32,6 +32,11 @@ disallowed-methods = [
 ]
 
 disallowed-types = []
+
+await-holding-invalid-types = [
+  { path = "tracing::span::Entered", reason = "use Instrument instead of holding a span guard across .await" },
+  { path = "tracing::span::EnteredSpan", reason = "use Instrument instead of holding a span guard across .await" },
+]
 
 # ".." appends to Clippy defaults (do not replace the full list).
 doc-valid-idents = [

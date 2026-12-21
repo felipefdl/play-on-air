@@ -24,7 +24,8 @@ dirs = { workspace = true }
 flacenc = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
-if-addrs = "0.15"
+# Interface names must resolve even when an interface has only a link-local IPv6 address.
+if-addrs = { version = "0.16", features = ["link-local"] }
 parking_lot = { workspace = true }
 rust_cast = { workspace = true }
 rustls = { workspace = true }
@@ -51,8 +52,7 @@ mdns-sd = { workspace = true }
 chacha20poly1305 = "0.11"
 claxon = { workspace = true }
 num-bigint = "0.5"
-plist = "1.9"
-serde_json = "1"
+plist = "1.11"
 sha2 = "0.11"
 tempfile = "3"
 # Time control for prebuffer-timeout and similar bridge unit tests.

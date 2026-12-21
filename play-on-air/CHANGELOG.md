@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.4
+
+### Security
+
+- update the libraries that handle pairing and JSON messages to fix known vulnerabilities
+
+### Fixes
+
+- send Cast the latest title and artwork after a skip, including changes that arrive while the next track buffers (#16)
+- keep track updates pending when Cast reports the queue item late, so an automatic track change can update the display without restarting playback (#16)
+- keep shared cover art across tracks on the same album and clear it when the album changes (#16)
+- restore idle speakers on macOS when Bonjour drops their registrations
+- preserve dots and backslashes in Linux speaker names and restart discovery if the browser disconnects
+
+### Build
+
+- building from source requires Rust 1.100.1 or newer
+
 ## 0.5.3
 
 - Fix: **a speaker stops as soon as the iPhone ends the stream** (switching AirPlay to the iPhone or another speaker, deselecting the last speaker of a group, or stopping playback). PlayOnAir never actually sent Cast STOP, so the speaker played out its read-ahead for about 12 seconds.

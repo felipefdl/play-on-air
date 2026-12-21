@@ -3,13 +3,13 @@
 # PlayOnAir multi-stage image (glibc). Used by Home Assistant OS via GHCR.
 # Build args: BUILD_VERSION, BUILD_ARCH (HA: amd64 | aarch64)
 
-ARG BUILD_VERSION=0.5.3
+ARG BUILD_VERSION=0.5.4
 ARG BUILD_ARCH=amd64
 
 # -----------------------------------------------------------------------------
 # Builder
 # -----------------------------------------------------------------------------
-FROM rust:1.99.1-bookworm AS builder
+FROM rust:1.100.1-trixie AS builder
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -18,7 +18,7 @@ RUN apt-get update \
     clang \
     cmake \
     libclang-dev \
-    pkg-config \
+    pkgconf \
     perl \
   && rm -rf /var/lib/apt/lists/*
 
@@ -38,7 +38,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # -----------------------------------------------------------------------------
 # Runtime
 # -----------------------------------------------------------------------------
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 ARG BUILD_VERSION
 ARG BUILD_ARCH

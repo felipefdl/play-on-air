@@ -100,38 +100,23 @@ fn spawn_signal_handler(shutdown_tx: watch::Sender<bool>) -> tokio::task::JoinHa
 
 /// Wait for one SIGINT or SIGTERM (or Ctrl-C on non-unix).
 async fn wait_for_first_shutdown_signal() {
-  let ctrl_c = tokio::signal::ctrl_c();
-
   #[cfg(unix)]
-  {
-    let mut sigterm = {
-      use tokio::signal::unix::{SignalKind, signal};
-      signal(SignalKind::terminate()).ok()
-    };
+  let mut sigterm = {
+    use tokio::signal::unix::{SignalKind, signal};
+    signal(SignalKind::terminate()).ok()
+  };
 
-    tokio::select! {
-      result = ctrl_c => {
-        if let Err(err) = result {
-          tracing::warn!(error = %err, "SIGINT handler error");
-        }
-        tracing::info!("received SIGINT");
+  tokio::select! {
+    result = tokio::signal::ctrl_c() => {
+      if let Err(err) = result {
+        tracing::warn!(error = %err, "SIGINT handler error");
       }
-      () = async {
-        if let Some(ref mut sig) = sigterm {
-          let _term = sig.recv().await;
-          tracing::info!("received SIGTERM");
-        } else {
-          std::future::pending::<()>().await;
-        }
-      } => {}
+      #[cfg(unix)]
+      tracing::info!("received SIGINT");
+      #[cfg(not(unix))]
+      tracing::info!("received interrupt signal");
     }
-  }
-
-  #[cfg(not(unix))]
-  {
-    if let Err(err) = ctrl_c.await {
-      tracing::warn!(error = %err, "SIGINT handler error");
-    }
-    tracing::info!("received interrupt signal");
+    #[cfg(unix)]
+    Some(()) = async { sigterm.as_mut()?.recv().await } => tracing::info!("received SIGTERM"),
   }
 }

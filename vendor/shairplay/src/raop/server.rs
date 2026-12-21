@@ -422,6 +422,19 @@ impl RaopServer {
         self.httpd.is_running()
     }
 
+    /// Whether both mDNS services were registered and have not been withdrawn.
+    /// On macOS this also detects registrations lost when mDNSResponder disconnects.
+    pub fn is_advertising(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.mdns.as_ref().is_some_and(MdnsService::is_alive)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.mdns.is_some()
+        }
+    }
+
     /// Stop the server: kill AP2 session tasks, abort RTSP connections, drop mDNS.
     ///
     /// PlayOnAir needs this after Cast steal so iOS leaves Now Playing. A plain

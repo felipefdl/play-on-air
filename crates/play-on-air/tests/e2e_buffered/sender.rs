@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use num_bigint::BigUint;
+use plist::plist_dict;
 use sha2::{Digest, Sha512};
 use shairplay::crypto::chacha_transport::EncryptedChannel;
 use shairplay::crypto::tlv::{TlvType, TlvValues};
@@ -124,14 +125,12 @@ impl Sender {
     let shk = [0x5A_u8; 32];
     let mut control = Control { rtsp, channel, cseq: 2 };
 
-    let local = || plist::Value::String("127.0.0.1".into());
-    let peer = dict([("ID", local()), ("Addresses", plist::Value::Array(vec![local()]))]);
-    let setup = dict([
-      ("timingProtocol", plist::Value::String("PTP".into())),
-      ("timingPeerInfo", plist::Value::Dictionary(peer)),
-      ("groupContainsGroupLeader", plist::Value::Boolean(false)),
-      ("isMultiSelectAirPlay", plist::Value::Boolean(true)),
-    ]);
+    let setup = plist_dict! {
+      "timingProtocol": "PTP",
+      "timingPeerInfo": { "ID": "127.0.0.1", "Addresses": ["127.0.0.1"] },
+      "groupContainsGroupLeader": false,
+      "isMultiSelectAirPlay": true,
+    };
     let initial = control.request("SETUP", rtsp_port, Some(&setup)).await;
     assert_eq!(initial.status, 200, "initial SETUP");
     let event_port = initial.plist_u64("eventPort").expect("eventPort");
@@ -139,17 +138,18 @@ impl Sender {
       .await
       .expect("connect event channel");
 
-    let stream = dict([
-      ("type", uint(103)),
-      ("audioFormat", uint(AUDIO_FORMAT_AAC_LC_44100_STEREO)),
-      ("ct", uint(4)),
-      ("sr", uint(u64::from(SAMPLE_RATE))),
-      ("spf", uint(u64::from(FRAME_SAMPLES))),
-      ("audioMode", plist::Value::String("default".into())),
-      ("controlPort", uint(0)),
-      ("shk", plist::Value::Data(shk.to_vec())),
-    ]);
-    let streams = dict([("streams", plist::Value::Array(vec![plist::Value::Dictionary(stream)]))]);
+    let streams = plist_dict! {
+      "streams": [{
+        "type": 103,
+        "audioFormat": AUDIO_FORMAT_AAC_LC_44100_STEREO,
+        "ct": 4,
+        "sr": SAMPLE_RATE,
+        "spf": FRAME_SAMPLES,
+        "audioMode": "default",
+        "controlPort": 0,
+        "shk": plist::Value::Data(shk.to_vec()),
+      }],
+    };
     let stream_setup = control.request("SETUP", rtsp_port, Some(&streams)).await;
     assert_eq!(stream_setup.status, 200, "stream SETUP");
     let data_port = stream_setup.stream_u64("dataPort").expect("dataPort");
@@ -185,45 +185,39 @@ impl Sender {
   /// `SETRATEANCHORTIME` rate 1: sample `rtp` plays at the sender's "now".
   pub(crate) async fn play_at_now(&mut self, rtp: u32) {
     let (secs, frac) = self.network_now();
-    let body = dict([
-      ("rate", uint(1)),
-      ("rtpTime", uint(u64::from(rtp))),
-      ("networkTimeSecs", uint(secs)),
-      ("networkTimeFrac", uint(frac)),
-      ("networkTimeTimelineID", uint(TIMELINE_ID)),
-      ("networkTimeFlags", uint(0)),
-    ]);
+    let body = plist_dict! {
+      "rate": 1,
+      "rtpTime": rtp,
+      "networkTimeSecs": secs,
+      "networkTimeFrac": frac,
+      "networkTimeTimelineID": TIMELINE_ID,
+      "networkTimeFlags": 0,
+    };
     let status = self.control("SETRATEANCHORTIME", Some(&body)).await;
     assert_eq!(status, 200, "SETRATEANCHORTIME rate 1");
   }
 
   /// `SETRATEANCHORTIME` rate 0 (pause; buffered audio stays queued).
   pub(crate) async fn pause(&mut self) {
-    let body = dict([("rate", uint(0))]);
+    let body = plist_dict! { "rate": 0 };
     let status = self.control("SETRATEANCHORTIME", Some(&body)).await;
     assert_eq!(status, 200, "SETRATEANCHORTIME rate 0");
   }
 
   /// Flush-all `FLUSHBUFFERED`: drop everything before `until` (exclusive).
   pub(crate) async fn flush_all(&mut self, until: Cursor) {
-    let body = dict([
-      ("flushUntilSeq", uint(u64::from(until.seq))),
-      ("flushUntilTS", uint(u64::from(until.rtp))),
-    ]);
+    let body = plist_dict! { "flushUntilSeq": until.seq, "flushUntilTS": until.rtp };
     let status = self.control("FLUSHBUFFERED", Some(&body)).await;
     assert_eq!(status, 200, "FLUSHBUFFERED");
   }
 
   /// Change tracks, or send the cover separately, without a new audio timeline.
   pub(crate) async fn now_playing(&mut self, title: &str, cover: Option<&[u8]>) {
-    let mut params = dict([("title", plist::Value::String(title.to_owned()))]);
+    let mut params = plist_dict! { "title": title };
     if let Some(bytes) = cover {
       drop(params.insert("artworkData".into(), plist::Value::Data(bytes.to_vec())));
     }
-    let command = dict([
-      ("type", plist::Value::String("updateMRNowPlayingInfo".into())),
-      ("params", plist::Value::Dictionary(params)),
-    ]);
+    let command = plist_dict! { "type": "updateMRNowPlayingInfo", "params": params };
     let reply = self.control.request_to("POST", "/command", Some(&command)).await;
     assert_eq!(reply.status, 200, "updateMRNowPlayingInfo");
   }
@@ -285,16 +279,6 @@ impl Sender {
   async fn control(&mut self, method: &str, body: Option<&plist::Dictionary>) -> u16 {
     self.control.request(method, self.rtsp_port, body).await.status
   }
-}
-
-/// Binary-plist dictionary from `(key, value)` pairs.
-fn dict<const N: usize>(entries: [(&str, plist::Value); N]) -> plist::Dictionary {
-  entries.into_iter().map(|(key, value)| (key.to_owned(), value)).collect()
-}
-
-/// Unsigned plist integer.
-fn uint(value: u64) -> plist::Value {
-  plist::Value::Integer(value.into())
 }
 
 /// Encrypted RTSP control connection of a [`Sender`].

@@ -9,7 +9,7 @@ categories = ["multimedia::audio", "network-programming"]
 readme = "README.md"
 homepage = "https://github.com/metaneutrons/shairplay-rust"
 repository = "https://github.com/fabianlindfors/shairplay"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 
 [dependencies]
 # Async runtime
@@ -34,7 +34,7 @@ num-bigint = "0.5"
 uuid = { version = "1", features = ["v4"] }
 
 # Encoding / parsing
-plist = "1.9"
+plist = "1.11"
 
 # Audio decode / resample / mixdown
 rubato = "5"
@@ -53,10 +53,10 @@ tracing = "0.1"
 hex = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-astro-dnssd = "0.3"
+astro-dnssd = "0.3.12"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-mdns-sd = "0.21"
+mdns-sd = "0.23"
 gethostname = "1"
 
 [features]
@@ -71,7 +71,7 @@ serial_test = "4"
 cpal = "0.18"
 rubato = "5"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 openh264 = "0.9"
 minifb = "0.29"
 

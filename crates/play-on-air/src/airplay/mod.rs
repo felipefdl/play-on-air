@@ -572,7 +572,7 @@ impl AirPlayReceiver {
     tracing::debug!(
       device_id = %device_id_owned,
       port,
-      hwaddr = %format_hwaddr(hwaddr),
+      hwaddr = %if_addrs::MacAddr::from(hwaddr),
       "AirPlay 2 receiver identity assigned"
     );
 
@@ -735,6 +735,7 @@ impl AirPlayManager {
       let guard = self.receivers.lock();
       if let Some(existing) = guard.get(device_id)
         && existing.name == airplay_name
+        && (!self.options.advertise || existing.server.is_advertising())
       {
         return Ok(());
       }
@@ -1038,16 +1039,6 @@ fn hash_device_id(device_id: &str) -> u64 {
   let mut hasher = std::collections::hash_map::DefaultHasher::new();
   device_id.hash(&mut hasher);
   hasher.finish()
-}
-
-fn format_hwaddr(mac: [u8; 6]) -> String {
-  let b0 = mac.first().copied().unwrap_or(0);
-  let b1 = mac.get(1).copied().unwrap_or(0);
-  let b2 = mac.get(2).copied().unwrap_or(0);
-  let b3 = mac.get(3).copied().unwrap_or(0);
-  let b4 = mac.get(4).copied().unwrap_or(0);
-  let b5 = mac.get(5).copied().unwrap_or(0);
-  format!("{b0:02x}:{b1:02x}:{b2:02x}:{b3:02x}:{b4:02x}:{b5:02x}")
 }
 
 /// AirPlay mute sentinel in dB (`GET_PARAMETER` / `SET_PARAMETER`).
@@ -1485,6 +1476,32 @@ mod tests {
         other => panic!("iter {iteration}: expected final Ended, got {other:?}"),
       }
     }
+  }
+
+  #[cfg(target_os = "macos")]
+  #[tokio::test(flavor = "current_thread")]
+  async fn ensure_restores_missing_bonjour_services_without_a_rename() {
+    let mut mgr = AirPlayManager::new(None).with_receiver_options(ReceiverOptions {
+      advertise: false,
+      ptp_ports: Some((0, 0)),
+      state_dir: None,
+    });
+    let id = "dev-bonjour-recovery";
+    let name = "Bonjour Recovery Test";
+    mgr.ensure(id, name).await.expect("start without advertisements");
+    let initial = mgr.pcm_ring(id).expect("receiver");
+    mgr.ensure(id, name).await.expect("keep unadvertised receiver");
+    assert!(Arc::ptr_eq(&initial, &mgr.pcm_ring(id).expect("same receiver")));
+
+    // The listener is running under the right name but its Bonjour records are absent.
+    mgr.options.advertise = true;
+    mgr.ensure(id, name).await.expect("restore advertisements");
+    let restored = mgr.pcm_ring(id).expect("restored receiver");
+    mgr.ensure(id, name).await.expect("keep live registrations");
+    assert!(Arc::ptr_eq(&restored, &mgr.pcm_ring(id).expect("live receiver")));
+    let advertising = mgr.receivers.lock().get(id).expect("receiver").server.is_advertising();
+    mgr.remove(id);
+    assert!(advertising);
   }
 
   #[tokio::test(flavor = "current_thread")]

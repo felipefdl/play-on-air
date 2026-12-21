@@ -272,7 +272,7 @@ impl Bridge {
     let group = self.session_group(device_id);
     let taken = self.take_live_session_if_gen(device_id, generation);
     // The Cast session played for the whole multizone group; its members go down with it.
-    let (followers, session_host) = group.map(|uuid| self.end_group(&uuid)).unwrap_or_default();
+    let (followers, session_host) = group.map_or_default(|uuid| self.end_group(&uuid));
     let kick_target = self.airplay.clone();
     let pool = Arc::clone(&self.cast_pool);
     let id = device_id.to_owned();

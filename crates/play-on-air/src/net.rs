@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use if_addrs::{IfAddr, get_if_addrs};
 use parking_lot::Mutex;
-use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 
 /// Per-candidate timeout for source-bound Cast TCP connect.
 const CAST_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -463,8 +463,6 @@ fn tcp_connect_from(local: Option<Ipv4Addr>, dest: SocketAddr, timeout: Duration
     socket.bind(&SocketAddr::from((ip, 0)).into())?;
   }
   socket.connect_timeout(&dest.into(), timeout)?;
-  // `connect_timeout` may leave the socket non-blocking on some platforms.
-  socket.set_nonblocking(false)?;
   Ok(socket.into())
 }
 
@@ -535,20 +533,12 @@ fn apply_cast_socket_options(stream: &TcpStream, keepalive: bool) {
   if !keepalive {
     return;
   }
-  let Ok(clone) = stream.try_clone() else {
-    return;
-  };
-  let socket = Socket::from(clone);
   let ka = TcpKeepalive::new()
     .with_time(CAST_TCP_KEEPALIVE_TIME)
     .with_interval(CAST_TCP_KEEPALIVE_INTERVAL);
-  if let Err(err) = socket.set_tcp_keepalive(&ka) {
+  if let Err(err) = SockRef::from(stream).set_tcp_keepalive(&ka) {
     tracing::debug!(error = %err, "Cast socket TCP keepalive failed");
   }
-  // Keep the underlying fd alive via the original `stream`; drop the wrapper without shutdown.
-  // `Socket` into TcpStream and forget would double-close; instead leak the Socket into a TcpStream
-  // that we drop without shutdown... Socket Drop closes the fd which is a clone, so closing is fine.
-  drop(socket);
 }
 
 /// Resolve `hostname` (often `uuid.local`) to an IPv4 string, if possible.

@@ -170,8 +170,8 @@ fn txt_map(txt: &[(String, String)]) -> std::collections::HashMap<String, String
 /// On Linux and other platforms, uses pure Rust `mdns-sd`.
 #[cfg(target_os = "macos")]
 pub(crate) struct MdnsService {
-    _raop_reg: Option<astro_dnssd::RegisteredDnsService>,
-    _airplay_reg: Option<astro_dnssd::RegisteredDnsService>,
+    raop_reg: Option<astro_dnssd::RegisteredDnsService>,
+    airplay_reg: Option<astro_dnssd::RegisteredDnsService>,
 }
 
 #[cfg(target_os = "macos")]
@@ -179,9 +179,15 @@ impl MdnsService {
     /// Create a new mDNS service manager.
     pub(crate) fn new() -> Result<Self, NetworkError> {
         Ok(Self {
-            _raop_reg: None,
-            _airplay_reg: None,
+            raop_reg: None,
+            airplay_reg: None,
         })
+    }
+
+    /// A disconnect from mDNSResponder invalidates either registration.
+    pub(crate) fn is_alive(&self) -> bool {
+        self.raop_reg.as_ref().is_some_and(|reg| reg.is_alive())
+            && self.airplay_reg.as_ref().is_some_and(|reg| reg.is_alive())
     }
 
     /// Register the _raop._tcp mDNS service.
@@ -192,7 +198,7 @@ impl MdnsService {
             .register()
             .map_err(|e| NetworkError::Mdns(format!("{e:?}")))?;
         tracing::info!(name = %info.raop_name, port = info.port, "mDNS: _raop._tcp registered");
-        self._raop_reg = Some(reg);
+        self.raop_reg = Some(reg);
         Ok(())
     }
 
@@ -204,17 +210,17 @@ impl MdnsService {
             .register()
             .map_err(|e| NetworkError::Mdns(format!("{e:?}")))?;
         tracing::info!(name = %info.airplay_name, port = info.port, "mDNS: _airplay._tcp registered");
-        self._airplay_reg = Some(reg);
+        self.airplay_reg = Some(reg);
         Ok(())
     }
 
     /// Unregister the _raop._tcp mDNS service.
     pub(crate) fn unregister_raop(&mut self) {
-        self._raop_reg = None;
+        self.raop_reg = None;
     }
     /// Unregister the _airplay._tcp mDNS service.
     pub(crate) fn unregister_airplay(&mut self) {
-        self._airplay_reg = None;
+        self.airplay_reg = None;
     }
 }
 

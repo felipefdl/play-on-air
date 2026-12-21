@@ -7,15 +7,15 @@ exclude = ["vendor/shairplay"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.99.1"
-version = "0.5.3"
+rust-version = "1.100.1"
+version = "0.5.4"
 license = "MIT"
 publish = false
 
 [workspace.dependencies]
 axum = { version = "0.8", features = [] }
 bytes = "1"
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive"] }
 claxon = "0.4"
 # Platform state directory default (pairing identity and paired controllers).
 dirs = "7"
@@ -23,12 +23,8 @@ flacenc = "0.5"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Pairing file key encoding. Already in the graph via shairplay.
 hex = "0.4"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
-log = "0.4"
-mdns-sd = "0.21"
-parking_lot = "0.12"
+mdns-sd = "0.23"
+parking_lot = "0.13"
 rust_cast = "0.21"
 # Direct dep for custom Cast TLS connect (SO_RCVTIMEO on the real client socket and the
 # Cast certificate verifier). Already in the graph via rust_cast 0.21; pin matches that path.
@@ -37,13 +33,13 @@ rustls = "0.23"
 rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 # Cast media JSON for messages `rust_cast` has no builder for (metadata `QUEUE_UPDATE`).
-serde_json = "1"
+serde_json = "1.0.157"
 # Vendored fork (LGPL-3.0-or-later): hard-stop aborts live RTSP/AP2 session tasks.
 # See vendor/shairplay/PLAYONAIR.md. Version pins lockfile/deny (path alone is `*`).
 shairplay = { path = "vendor/shairplay", version = "0.7.0" }
 socket2 = "0.6"
 thiserror = "2"
-tokio = { version = "1", features = [
+tokio = { version = "1.55", features = [
   "macros",
   "rt-multi-thread",
   "net",
@@ -53,15 +49,16 @@ tokio = { version = "1", features = [
   "time",
   "fs",
 ] }
-toml = { version = "0.8", features = ["parse", "display"] }
-tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace"] }
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
 tracing = "0.1"
 tracing-log = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["v4"] }
 # Cast verifier: SPKI from device certificates, including X.509 v1 that webpki rejects.
 x509-parser = "0.18"
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

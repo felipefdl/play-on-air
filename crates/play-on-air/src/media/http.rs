@@ -1,6 +1,5 @@
 //! Axum-based media HTTP server binding `0.0.0.0:0` and serving stream bytes.
 
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -479,7 +478,7 @@ async fn serve_stream_head(State(state): State<AppState>) -> Response {
     MediaContent::LiveFlac { .. } => {
       // Empty stream (not empty fixed body) so hyper does not invent Content-Length: 0 —
       // GET is unbounded/chunked and HEAD must match (no Content-Length).
-      let mut response = Body::from_stream(stream::empty::<std::result::Result<Bytes, Infallible>>()).into_response();
+      let mut response = Body::from_stream(stream::empty::<std::result::Result<Bytes, !>>()).into_response();
       *response.status_mut() = StatusCode::OK;
       drop(
         response
@@ -682,7 +681,7 @@ fn live_wav_byte_stream(
   bytes_served: Arc<AtomicU64>,
   last_body_write: Arc<RwLock<Option<Instant>>>,
   rollover: Arc<RolloverSignal>,
-) -> impl stream::Stream<Item = std::result::Result<Bytes, Infallible>> + Send {
+) -> impl stream::Stream<Item = std::result::Result<Bytes, !>> + Send {
   let header_bytes = Bytes::copy_from_slice(&header);
   let initial = LiveStreamState {
     ring,
@@ -796,7 +795,7 @@ fn live_flac_byte_stream(
   generation: u64,
   bytes_served: Arc<AtomicU64>,
   last_body_write: Arc<RwLock<Option<Instant>>>,
-) -> impl stream::Stream<Item = std::result::Result<Bytes, Infallible>> + Send {
+) -> impl stream::Stream<Item = std::result::Result<Bytes, !>> + Send {
   let ch = channels.max(1);
   let initial = LiveFlacState {
     ring,
@@ -963,7 +962,7 @@ impl LiveFlacState {
     .await;
   }
 
-  fn emit_chunk(mut self, chunk: Bytes, pcm_frames: usize) -> (std::result::Result<Bytes, Infallible>, Self) {
+  fn emit_chunk(mut self, chunk: Bytes, pcm_frames: usize) -> (std::result::Result<Bytes, !>, Self) {
     let n = chunk.len() as u64;
     self.bytes_sent = self.bytes_sent.saturating_add(n);
     self.bytes_served.store(self.bytes_sent, Ordering::Release);
@@ -1027,7 +1026,7 @@ impl LiveStreamState {
   }
 
   /// Zero-pad up to `byte_count` (final partial region before Content-Length).
-  fn emit_silence_pad(mut self, byte_count: u64) -> (std::result::Result<Bytes, Infallible>, Self) {
+  fn emit_silence_pad(mut self, byte_count: u64) -> (std::result::Result<Bytes, !>, Self) {
     let n = usize::try_from(byte_count).unwrap_or(0);
     self.bytes_buf.clear();
     self.bytes_buf.resize(n, 0);
@@ -1076,7 +1075,7 @@ impl LiveStreamState {
     .await;
   }
 
-  fn emit_chunk(mut self, chunk: Bytes, pcm_frames: usize) -> (std::result::Result<Bytes, Infallible>, Self) {
+  fn emit_chunk(mut self, chunk: Bytes, pcm_frames: usize) -> (std::result::Result<Bytes, !>, Self) {
     let before = self.bytes_sent;
     let n = chunk.len() as u64;
     self.bytes_sent = before.saturating_add(n);

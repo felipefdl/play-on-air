@@ -238,22 +238,14 @@ pub trait AudioSession: Send + Sync {
 mod tests {
     use super::SessionGroup;
 
-    fn dict(entries: Vec<(&str, plist::Value)>) -> plist::Dictionary {
-        entries
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value))
-            .collect()
-    }
+    use plist::plist_dict;
 
     #[test]
     fn session_group_reads_both_keys() {
-        let setup = dict(vec![
-            (
-                "groupUUID",
-                plist::Value::String("5A0C9F1E-1111-2222-3333-444455556666".into()),
-            ),
-            ("isMultiSelectAirPlay", plist::Value::Boolean(true)),
-        ]);
+        let setup = plist_dict! {
+            "groupUUID": "5A0C9F1E-1111-2222-3333-444455556666",
+            "isMultiSelectAirPlay": true,
+        };
         assert_eq!(
             SessionGroup::from_setup(&setup),
             SessionGroup {
@@ -265,25 +257,19 @@ mod tests {
 
     #[test]
     fn session_group_defaults_when_keys_absent() {
-        let setup = dict(vec![("timingProtocol", plist::Value::String("PTP".into()))]);
+        let setup = plist_dict! { "timingProtocol": "PTP" };
         assert_eq!(SessionGroup::from_setup(&setup), SessionGroup::default());
     }
 
     #[test]
     fn session_group_ignores_empty_uuid() {
-        let setup = dict(vec![
-            ("groupUUID", plist::Value::String(String::new())),
-            ("isMultiSelectAirPlay", plist::Value::Boolean(false)),
-        ]);
+        let setup = plist_dict! { "groupUUID": "", "isMultiSelectAirPlay": false };
         assert_eq!(SessionGroup::from_setup(&setup), SessionGroup::default());
     }
 
     #[test]
     fn session_group_ignores_wrong_types() {
-        let setup = dict(vec![
-            ("groupUUID", plist::Value::Integer(42.into())),
-            ("isMultiSelectAirPlay", plist::Value::String("true".into())),
-        ]);
+        let setup = plist_dict! { "groupUUID": 42, "isMultiSelectAirPlay": "true" };
         assert_eq!(SessionGroup::from_setup(&setup), SessionGroup::default());
     }
 }
