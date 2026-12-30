@@ -454,24 +454,20 @@ async fn now_playing_follows_late_queue_item_without_interrupting_audio() {
   let item = &title_update.payload["items"][0];
   assert_eq!(item["itemId"], 17);
   assert_eq!(item["media"]["metadata"]["title"], "Second");
-  assert!(item["media"]["metadata"]["images"][0].is_null(), "stale cover");
+  // The cover is still on its way: its link goes out now, and the request waits for the image.
+  let cover_url = item["media"]["metadata"]["images"][0]["url"].as_str().expect("reserved cover");
+  let ((), served) = tokio::join!(sender.now_playing("Second", Some(b"cover two")), http_get(cover_url));
+  assert!(served.ends_with(b"cover two"), "the reserved link serves the cover");
 
-  sender.now_playing("Second", Some(b"cover two")).await;
-  let cover_update = wait_for_queue_update(&harness.cast, 1).await;
   let commands = harness.cast.commands();
   let load = commands.iter().find(|cmd| cmd.kind == "LOAD").expect("initial LOAD");
   let original = &load.payload["media"];
   assert_eq!(original["metadata"]["title"], "First");
   let original_cover = original["metadata"]["images"][0]["url"].as_str().expect("first cover");
-  let updated = &cover_update.payload["items"][0]["media"];
-  assert_eq!(updated["metadata"]["title"], "Second");
-  let new_cover = updated["metadata"]["images"][0]["url"].as_str().expect("second cover");
-  assert_ne!(new_cover, original_cover);
-  for update in [&title_update, &cover_update] {
-    assert_eq!(update.destination, load.destination);
-    assert_eq!(update.payload["mediaSessionId"], 1);
-    assert_eq!(update.payload["items"][0]["media"]["contentId"], original["contentId"]);
-  }
+  assert_ne!(cover_url, original_cover, "stale cover");
+  assert_eq!(title_update.destination, load.destination);
+  assert_eq!(title_update.payload["mediaSessionId"], 1);
+  assert_eq!(item["media"]["contentId"], original["contentId"]);
   assert_eq!(commands.iter().filter(|cmd| cmd.kind == "LOAD").count(), 1);
   assert!(
     !commands
@@ -482,6 +478,21 @@ async fn now_playing_follows_late_queue_item_without_interrupting_audio() {
   assert_no_audio_loss_warnings();
   sender.teardown().await;
   harness.stop().await;
+}
+
+async fn http_get(url: &str) -> Vec<u8> {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let (host_port, path) = url
+    .strip_prefix("http://")
+    .and_then(|rest| rest.split_once('/'))
+    .expect("http URL");
+  let mut stream = tokio::net::TcpStream::connect(host_port).await.expect("connect media server");
+  let request = format!("GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+  stream.write_all(request.as_bytes()).await.expect("send GET");
+  let mut reply = Vec::new();
+  let _len = stream.read_to_end(&mut reply).await.expect("read reply");
+  reply
 }
 
 /// Launching the receiver app can take seconds, and only a LOAD sets what the display shows:

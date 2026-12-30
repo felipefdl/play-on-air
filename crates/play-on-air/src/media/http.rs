@@ -16,7 +16,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::stream;
 use parking_lot::RwLock;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::sleep;
 
 use crate::audio::{
@@ -140,6 +140,9 @@ impl RolloverSignal {
 
 /// Largest artwork image served (bigger sender images are dropped at ingest).
 pub const MAX_ARTWORK_BYTES: usize = 4 * 1024 * 1024;
+/// Longest a request for a reserved cover waits for the sender to deliver it. Senders took up to
+/// about a second after the title; a Cast TV kept its request open for a cover sent after nine.
+const ARTWORK_WAIT: Duration = Duration::from_secs(8);
 
 /// Album artwork served at `/artwork/<id>`; a new image gets a new id, so Cast refetches.
 #[derive(Debug)]
@@ -171,8 +174,16 @@ struct AppState {
   last_body_write: Arc<RwLock<Option<Instant>>>,
   /// Notifies the bridge when a `LiveWav` body ends for Content-Length rollover.
   rollover: Arc<RolloverSignal>,
-  /// Current now-playing artwork (only this id is served).
-  artwork: Arc<RwLock<Option<Arc<Artwork>>>>,
+  /// What `/artwork/<id>` serves (only these ids).
+  artwork: Arc<watch::Sender<ArtworkSlot>>,
+}
+
+/// Current now-playing artwork.
+#[derive(Debug, Default)]
+struct ArtworkSlot {
+  artwork: Option<Arc<Artwork>>,
+  /// Id of a cover the sender has yet to deliver: requests for it wait.
+  reserved: Option<u64>,
 }
 
 /// Publishes now-playing artwork at `/artwork/<id>`; cloned into Cast LOADs, which read the
@@ -180,15 +191,16 @@ struct AppState {
 #[derive(Debug, Clone)]
 pub struct ArtworkPublisher {
   base_url: String,
-  slot: Arc<RwLock<Option<Arc<Artwork>>>>,
+  slot: Arc<watch::Sender<ArtworkSlot>>,
 }
 
 impl ArtworkPublisher {
-  /// Serve only `artwork` and return the URL Cast fetches it from (`None` serves nothing).
-  pub fn publish(&self, artwork: Option<Arc<Artwork>>) -> Option<String> {
-    let url = artwork.as_ref().map(|art| format!("{}/artwork/{}", self.base_url, art.id));
-    *self.slot.write() = artwork;
-    url
+  /// Serve only `artwork`, or hold requests for the `reserved` id until it is published, and
+  /// return the URL Cast fetches the cover from. With neither, nothing is served.
+  pub fn publish(&self, artwork: Option<Arc<Artwork>>, reserved: Option<u64>) -> Option<String> {
+    let id = artwork.as_ref().map(|art| art.id).or(reserved);
+    drop(self.slot.send_replace(ArtworkSlot { artwork, reserved }));
+    id.map(|cover| format!("{}/artwork/{cover}", self.base_url))
   }
 }
 
@@ -207,7 +219,7 @@ pub struct MediaServerHandle {
   bytes_served: Arc<AtomicU64>,
   last_body_write: Arc<RwLock<Option<Instant>>>,
   rollover: Arc<RolloverSignal>,
-  artwork: Arc<RwLock<Option<Arc<Artwork>>>>,
+  artwork: Arc<watch::Sender<ArtworkSlot>>,
   shutdown_tx: Option<oneshot::Sender<()>>,
   serve_task: tokio::task::JoinHandle<()>,
 }
@@ -233,12 +245,13 @@ impl MediaServerHandle {
 
   /// Actively end in-flight LiveWav/LiveFlac bodies and refuse new pulls.
   ///
-  /// Sets content to [`MediaContent::Empty`] (subsequent GET → 404) and bumps
-  /// `live_generation` so active bodies see `is_superseded()` and return `None`.
-  /// Safe to call more than once. Prefer this before aborting the serve task so
+  /// Sets content to [`MediaContent::Empty`] (subsequent GET → 404), releases requests waiting
+  /// for a cover, and bumps `live_generation` so active bodies see `is_superseded()` and
+  /// return `None`. Safe to call more than once. Prefer this before aborting the serve task so
   /// bodies end cleanly even when graceful shutdown is slow.
   pub fn invalidate_live(&self) {
     *self.content.write() = MediaContent::Empty;
+    drop(self.artwork.send_replace(ArtworkSlot::default()));
     let generation = self.live_generation.fetch_add(1, Ordering::AcqRel).saturating_add(1);
     tracing::debug!(generation, "media live bodies invalidated");
   }
@@ -336,7 +349,7 @@ impl MediaServer {
     let bytes_served = Arc::new(AtomicU64::new(0));
     let last_body_write = Arc::new(RwLock::new(None));
     let rollover = Arc::new(RolloverSignal::default());
-    let artwork = Arc::new(RwLock::new(None));
+    let artwork = Arc::new(watch::Sender::new(ArtworkSlot::default()));
     let state = AppState {
       content: Arc::clone(&content),
       live_generation: Arc::clone(&live_generation),
@@ -390,8 +403,16 @@ impl MediaServer {
 }
 
 /// GET `/artwork/{id}` — the current artwork when `id` matches, else 404.
+///
+/// Cast takes a cover only with a LOAD, which can go out before the sender delivers the new
+/// track's image, so a request for a reserved id waits up to [`ARTWORK_WAIT`] for it.
 async fn serve_artwork(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
-  let Some(artwork) = state.artwork.read().clone().filter(|art| art.id == id) else {
+  let mut slot = state.artwork.subscribe();
+  let current = match tokio::time::timeout(ARTWORK_WAIT, slot.wait_for(|now| now.reserved != Some(id))).await {
+    Ok(Ok(now)) => now.artwork.clone(),
+    Ok(Err(_)) | Err(_) => None,
+  };
+  let Some(artwork) = current.filter(|art| art.id == id) else {
     return StatusCode::NOT_FOUND.into_response();
   };
   let mut response = Body::from(artwork.body.clone()).into_response();
@@ -1522,7 +1543,7 @@ mod tests {
     });
     let artwork = handle.artwork();
     assert_eq!(
-      artwork.publish(Some(Arc::clone(&art))),
+      artwork.publish(Some(Arc::clone(&art)), None),
       Some(format!("{}/artwork/41", handle.base_url))
     );
 
@@ -1535,8 +1556,31 @@ mod tests {
     let stale = get_raw(&host_port, "/artwork/40").await;
     assert!(String::from_utf8_lossy(&stale).starts_with("HTTP/1.1 404"));
 
-    assert_eq!(artwork.publish(None), None);
-    let cleared = get_raw(&host_port, "/artwork/41").await;
+    let reserved_url = Some(format!("{}/artwork/42", handle.base_url));
+    assert_eq!(artwork.publish(None, Some(42)), reserved_url);
+    let previous = get_raw(&host_port, "/artwork/41").await;
+    assert!(String::from_utf8_lossy(&previous).starts_with("HTTP/1.1 404"));
+    let (delivered, url) = tokio::join!(get_raw(&host_port, "/artwork/42"), async {
+      sleep(Duration::from_millis(100)).await;
+      let late = Arc::new(Artwork {
+        id: 42,
+        content_type: "image/png".to_owned(),
+        body: Bytes::from_static(b"\x89PNG-late"),
+      });
+      artwork.publish(Some(late), None)
+    });
+    assert_eq!(url, reserved_url, "the LOAD's link stays valid");
+    assert!(delivered.ends_with(b"\x89PNG-late"), "the request waited for the cover");
+
+    assert_eq!(artwork.publish(None, Some(43)), Some(format!("{}/artwork/43", handle.base_url)));
+    let (skipped, _next) = tokio::join!(get_raw(&host_port, "/artwork/43"), async {
+      sleep(Duration::from_millis(100)).await;
+      artwork.publish(None, Some(44))
+    });
+    assert!(String::from_utf8_lossy(&skipped).starts_with("HTTP/1.1 404"), "track changed");
+
+    assert_eq!(artwork.publish(None, None), None);
+    let cleared = get_raw(&host_port, "/artwork/42").await;
     assert!(String::from_utf8_lossy(&cleared).starts_with("HTTP/1.1 404"));
     handle.shutdown();
   }

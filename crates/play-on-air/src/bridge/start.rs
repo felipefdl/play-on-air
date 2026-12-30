@@ -422,7 +422,7 @@ impl Bridge {
     stream_url: &str,
     egress: &mut EgressKind,
   ) -> Result<crate::cast::MediaSessionRef> {
-    let track = self.latest_track(device_id, media, &device.name);
+    let track = self.first_track(device_id, media, &device.name);
     match *egress {
       EgressKind::FlacLive => {
         media.set_content(MediaContent::LiveFlac {

@@ -120,7 +120,14 @@ pub struct NowPlaying {
   pub album: Option<String>,
   /// Album artwork (a new image gets a new id).
   pub artwork: Option<Arc<Artwork>>,
+  /// Id reserved for this track's artwork while the sender has yet to deliver it. Only set once
+  /// the sender has sent a cover: some never do.
+  pub reserved_artwork: Option<u64>,
 }
+
+/// How long before a track's text its cover can arrive. When a stream starts, senders deliver
+/// the cover first (8 to 13 ms ahead, on an iPhone); on a track change it follows the text.
+const COVER_LEAD: Duration = Duration::from_millis(100);
 
 /// Keep sender identifiers private, alongside the snapshot they describe.
 #[derive(Debug, Default)]
@@ -128,6 +135,11 @@ struct NowPlayingState {
   snapshot: NowPlaying,
   item_id: Option<u32>,
   persistent_id: Option<u64>,
+  /// When the last cover arrived, until the next text claims or outlives it.
+  cover_at: Option<Instant>,
+  /// The sender named a track since the audio stream started, so `snapshot` is not a leftover
+  /// of the stream before.
+  named_since_stream_start: bool,
 }
 
 impl NowPlayingState {
@@ -143,6 +155,8 @@ impl NowPlayingState {
     // Senders send blank text for details they do not have yet; the real value follows.
     let known = |text: &Option<String>| text.clone().filter(|value| !value.trim().is_empty());
     let (title, artist, album) = (known(&metadata.title), known(&metadata.artist), known(&metadata.album));
+    self.named_since_stream_start |= title.is_some();
+    let cover_is_for_this_text = self.cover_at.take().is_some_and(|at| at.elapsed() < COVER_LEAD);
 
     let current = &mut self.snapshot;
     let title_changed = current.title != title;
@@ -153,27 +167,53 @@ impl NowPlayingState {
     // replacing known details invalidates the cover; filling in missing text can
     // follow a separately delivered image.
     let same_album = !album_changed && current.album.is_some();
-    let clear_artwork = !same_album
-      && current.artwork.is_some()
+    let new_track = !same_album
       && (id_changed
         || (title_changed && current.title.is_some())
         || (artist_changed && current.artist.is_some())
         || (album_changed && current.album.is_some()));
+    let clear_artwork =
+      new_track && !cover_is_for_this_text && (current.artwork.is_some() || current.reserved_artwork.is_some());
     if !text_changed && !clear_artwork {
       return None;
     }
     if clear_artwork {
       current.artwork = None;
+      current.reserved_artwork = Some(next_artwork_id());
     }
     current.title = title;
     current.artist = artist;
     current.album = album;
     Some(current.clone())
   }
+
+  /// Returns `None` for the cover already shown (senders repeat it).
+  fn update_cover(&mut self, mime_type: &str, image: &[u8]) -> Option<NowPlaying> {
+    self.cover_at = Some(Instant::now());
+    let current = &mut self.snapshot;
+    if current
+      .artwork
+      .as_ref()
+      .is_some_and(|art| art.content_type == mime_type && art.body.as_ref() == image)
+    {
+      return None;
+    }
+    let id = current.reserved_artwork.take().unwrap_or_else(next_artwork_id);
+    current.artwork = Some(Arc::new(Artwork {
+      id,
+      content_type: mime_type.to_owned(),
+      body: Bytes::copy_from_slice(image),
+    }));
+    Some(current.clone())
+  }
 }
 
 /// Process-unique artwork ids, so each image has its own `/artwork/<id>` URL.
 static NEXT_ARTWORK_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_artwork_id() -> u64 {
+  NEXT_ARTWORK_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Shared mutable ring slot so `audio_init` can rebuild the ring for the stream format.
 #[derive(Debug)]
@@ -377,6 +417,7 @@ impl AudioHandler for RingHandler {
     // shairplay aborts any prior audio session before this callback (exclusive
     // active audio). We always replace the ring; the stack drops the old session.
     self.state.replace_ring(Arc::clone(&ring));
+    self.now_playing.lock().named_since_stream_start = false;
     tracing::info!(
       device_id = %self.state.device_id,
       sample_rate,
@@ -442,21 +483,8 @@ impl AudioHandler for RingHandler {
       );
       return;
     }
-    let snapshot = {
-      let now_playing = &mut self.now_playing.lock().snapshot;
-      if now_playing
-        .artwork
-        .as_ref()
-        .is_some_and(|art| art.content_type == mime_type && art.body.as_ref() == coverart)
-      {
-        return;
-      }
-      now_playing.artwork = Some(Arc::new(Artwork {
-        id: NEXT_ARTWORK_ID.fetch_add(1, Ordering::Relaxed),
-        content_type: mime_type.to_owned(),
-        body: Bytes::copy_from_slice(coverart),
-      }));
-      now_playing.clone()
+    let Some(snapshot) = self.now_playing.lock().update_cover(mime_type, coverart) else {
+      return;
     };
     tracing::debug!(device_id = %self.state.device_id, mime_type, bytes = coverart.len(), "AirPlay artwork");
     self.emit_now_playing(snapshot);
@@ -632,6 +660,11 @@ impl AirPlayReceiver {
   /// What the sender last reported as now playing.
   pub fn now_playing(&self) -> NowPlaying {
     self.now_playing.lock().snapshot.clone()
+  }
+
+  /// Whether the sender named a track since its current audio stream started.
+  pub fn track_named(&self) -> bool {
+    self.now_playing.lock().named_since_stream_start
   }
 
   /// Report a Cast-side volume change to the sender (`dvlc`) and to `GET_PARAMETER volume`.
@@ -979,6 +1012,12 @@ impl AirPlayManager {
     self.receivers.lock().get(device_id).map(AirPlayReceiver::now_playing)
   }
 
+  /// Whether `device_id`'s sender named a track since its current audio stream started; `true`
+  /// without a receiver, which has nothing to wait for.
+  pub fn track_named(&self, device_id: &str) -> bool {
+    self.receivers.lock().get(device_id).is_none_or(AirPlayReceiver::track_named)
+  }
+
   /// Report a Cast-side volume / mute change to `device_id`'s sender.
   pub fn report_volume(&self, device_id: &str, level: f32, muted: bool) -> Result<()> {
     self
@@ -1276,6 +1315,7 @@ mod tests {
     handler.on_metadata(&track("First", "Album one"));
     handler.on_coverart("image/jpeg", b"cover one");
     while rx.try_recv().is_ok() {}
+    outlast_cover_lead(&handler);
 
     handler.on_metadata(&track("Second", ""));
     let announced = next_now_playing(&mut rx);
@@ -1287,6 +1327,96 @@ mod tests {
     let named = next_now_playing(&mut rx);
     assert_eq!(named.album.as_deref(), Some("Album two"));
     assert_eq!(named.artwork.expect("cover survives the album name").id, cover.id);
+  }
+
+  /// A LOAD can go out before the new track's cover arrives, so its link is known up front.
+  #[test]
+  fn now_playing_reserves_the_next_cover_once_the_sender_sends_covers() {
+    let (handler, mut rx) = now_playing_handler();
+    let track = |title: &str| TrackMetadata {
+      title: Some(title.to_owned()),
+      ..TrackMetadata::default()
+    };
+    handler.on_metadata(&track("First"));
+    handler.on_metadata(&track("Second"));
+    while let Ok(AirPlaySessionEvent::NowPlaying { now_playing, .. }) = rx.try_recv() {
+      assert_eq!(now_playing.reserved_artwork, None, "this sender may never send covers");
+    }
+
+    handler.on_coverart("image/jpeg", b"cover");
+    assert!(next_now_playing(&mut rx).artwork.is_some());
+    outlast_cover_lead(&handler);
+    handler.on_metadata(&track("Third"));
+    let third = next_now_playing(&mut rx)
+      .reserved_artwork
+      .expect("reserved for the third track");
+    handler.on_metadata(&track("Fourth"));
+    let fourth = next_now_playing(&mut rx)
+      .reserved_artwork
+      .expect("reserved for the fourth track");
+    assert_ne!(fourth, third, "a late cover must not reach the skipped track");
+
+    handler.on_coverart("image/jpeg", b"fourth cover");
+    let delivered = next_now_playing(&mut rx);
+    assert_eq!(delivered.artwork.expect("fourth cover").id, fourth);
+    assert_eq!(delivered.reserved_artwork, None);
+  }
+
+  /// The next text no longer counts as the text of the cover that came last.
+  fn outlast_cover_lead(handler: &RingHandler) {
+    handler.now_playing.lock().cover_at = None;
+  }
+
+  /// A stream starts with the cover, then the text, sometimes with new ids for the same song.
+  #[test]
+  fn now_playing_keeps_a_cover_that_arrives_just_before_its_track() {
+    let (handler, mut rx) = now_playing_handler();
+    let track = |title: &str, id: u64| TrackMetadata {
+      title: Some(title.to_owned()),
+      persistent_id: Some(id),
+      ..TrackMetadata::default()
+    };
+    handler.on_metadata(&track("First", 1));
+    handler.on_coverart("image/jpeg", b"cover one");
+    outlast_cover_lead(&handler);
+    while rx.try_recv().is_ok() {}
+
+    handler.on_coverart("image/jpeg", b"cover two");
+    let cover = next_now_playing(&mut rx).artwork.expect("early cover");
+    handler.on_metadata(&track("Second", 2));
+    let second = next_now_playing(&mut rx);
+    assert_eq!(second.artwork.expect("cover two is the second track's").id, cover.id);
+
+    handler.on_coverart("image/jpeg", b"cover two");
+    handler.on_metadata(&track("Second", 3));
+    assert!(rx.try_recv().is_err(), "same song and cover, new id");
+    handler.on_metadata(&track("Third", 4));
+    assert!(next_now_playing(&mut rx).artwork.is_none(), "one cover, one track");
+  }
+
+  #[test]
+  fn track_named_restarts_with_each_stream() {
+    let (handler, _rx) = now_playing_handler();
+    let named = || handler.now_playing.lock().named_since_stream_start;
+    let format = || AudioFormat {
+      codec: shairplay::AudioCodec::Pcm,
+      bits: 32,
+      channels: 2,
+      sample_rate: 44_100,
+    };
+    let meta = |title: &str| TrackMetadata {
+      title: Some(title.to_owned()),
+      ..TrackMetadata::default()
+    };
+    let _first = handler.audio_init(format());
+    handler.on_metadata(&meta(""));
+    assert!(!named(), "a blank title names nothing");
+    handler.on_metadata(&meta("Song"));
+    assert!(named());
+    let _second = handler.audio_init(format());
+    assert!(!named(), "the last stream's title may be stale");
+    handler.on_metadata(&meta("Song"));
+    assert!(named(), "the same song again counts");
   }
 
   #[test]

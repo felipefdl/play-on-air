@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use shairplay::MediaRemoteCommand;
 
@@ -24,6 +24,11 @@ use crate::registry::CAST_GROUP_MODEL;
 use super::Bridge;
 use super::state::DeviceState;
 
+/// Longest the first LOAD of a stream waits for the sender to name the track. The default
+/// receiver takes a title only from a LOAD, and an iPhone named it up to 230 ms after the audio
+/// started. Launching the receiver app often takes longer than that anyway.
+const FIRST_TITLE_WAIT: Duration = Duration::from_millis(500);
+
 /// Cast metadata for `now_playing`, with its cover served through `artwork`. Without a sender
 /// title, the Cast device name stands in so the sink UI never shows a bare URL.
 fn cast_track(now_playing: &NowPlaying, artwork: &ArtworkPublisher, fallback_title: &str) -> CastTrack {
@@ -31,7 +36,7 @@ fn cast_track(now_playing: &NowPlaying, artwork: &ArtworkPublisher, fallback_tit
     title: Some(now_playing.title.clone().unwrap_or_else(|| fallback_title.to_owned())),
     artist: now_playing.artist.clone(),
     album: now_playing.album.clone(),
-    image_url: artwork.publish(now_playing.artwork.clone()),
+    image_url: artwork.publish(now_playing.artwork.clone(), now_playing.reserved_artwork),
   }
 }
 
@@ -51,10 +56,29 @@ impl Bridge {
     })
   }
 
+  /// Like [`Self::latest_track`], for the first LOAD of a stream: blocks up to
+  /// [`FIRST_TITLE_WAIT`] until the sender named the track.
+  pub(super) fn first_track(&self, device_id: &str, media: &MediaServerHandle, fallback_title: &str) -> LatestTrack {
+    let latest = self.latest_track(device_id, media, fallback_title);
+    let airplay = self.airplay.clone();
+    let id = device_id.to_owned();
+    Arc::new(move || {
+      let deadline = Instant::now() + FIRST_TITLE_WAIT;
+      while airplay.as_ref().is_some_and(|manager| !manager.track_named(&id)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+      }
+      latest()
+    })
+  }
+
   /// The sender's now-playing changed: refresh the live session's Cast metadata in place.
   ///
-  /// Not playing yet: the next LOAD reads the receiver's now-playing state instead.
-  pub(super) fn handle_now_playing(&self, device_id: &str, now_playing: &NowPlaying) {
+  /// Not playing yet: the next LOAD reads the receiver's now-playing state instead. That state
+  /// wins here too: events queue up during a LOAD, and replaying an older one would withdraw
+  /// the cover link the LOAD just sent.
+  pub(super) fn handle_now_playing(&self, device_id: &str, event: &NowPlaying) {
+    let live = self.airplay.as_ref().and_then(|manager| manager.now_playing(device_id));
+    let now_playing = live.as_ref().unwrap_or(event);
     let (track, media_key) = {
       let devices = self.devices.lock();
       let Some(DeviceState::Playing { session, .. }) = devices.get(device_id).map(|slot| &slot.state) else {
@@ -204,7 +228,7 @@ mod tests {
 
     // Sender honors `paus` → AirPlay rate 0 → bridge must not send Cast PAUSE back.
     bridge.handle_pause("dev-rc", Instant::now());
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     {
       let devices = bridge.devices.lock();
       let Some(DeviceState::Playing { session, .. }) = devices.get("dev-rc").map(|slot| &slot.state) else {
@@ -293,6 +317,7 @@ mod tests {
         content_type: "image/jpeg".to_owned(),
         body: Bytes::from_static(b"jpeg"),
       })),
+      reserved_artwork: None,
     };
     bridge.handle_now_playing("dev-np", &now_playing);
     let shown = track.lock().clone();
