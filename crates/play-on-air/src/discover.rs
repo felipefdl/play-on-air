@@ -26,6 +26,15 @@ use crate::error::{Error, Result};
 use crate::registry::DEFAULT_PENDING_LEAVE;
 use crate::registry::{Device, DeviceRegistry};
 
+/// How often macOS restarts `dns-sd -B`.
+///
+/// `dns-sd -B` prints `Add` once per device, so a long-running browse never refreshes
+/// `last_seen` and a present device expires after `DEFAULT_STALE_TTL` for good. A new browse
+/// reports every present device again. Two refreshes fit in the TTL, so one failed resolve
+/// does not expire a device.
+#[cfg(target_os = "macos")]
+const BROWSE_REFRESH: Duration = Duration::from_secs(240);
+
 /// DNS-SD service type for Google Cast (no domain suffix).
 pub const GOOGLECAST_REGTYPE: &str = "_googlecast._tcp";
 
@@ -509,23 +518,28 @@ pub fn resolve_cast_host(hostname: &str) -> String {
 // Shared child stdout session helper
 // ---------------------------------------------------------------------------
 
-/// Kill `child` when `shutdown` is set so a blocking stdout reader unblocks.
+/// Kill `child` when `shutdown` is set or `refresh_at` passes so a blocking stdout reader unblocks.
+///
+/// The thread returns `true` when it stopped the child for a refresh.
 #[cfg(target_os = "macos")]
 fn spawn_shutdown_watcher(
   shared_child: Arc<std::sync::Mutex<Child>>,
   session_done: Arc<std::sync::atomic::AtomicBool>,
   shutdown: watch::Receiver<bool>,
-) -> std::thread::JoinHandle<()> {
+  refresh_at: Instant,
+) -> std::thread::JoinHandle<bool> {
   std::thread::spawn(move || {
     while !session_done.load(std::sync::atomic::Ordering::Relaxed) {
-      if *shutdown.borrow() {
+      let stopping = *shutdown.borrow();
+      if stopping || Instant::now() >= refresh_at {
         if let Ok(mut guard) = shared_child.lock() {
           terminate_child(&mut guard);
         }
-        break;
+        return !stopping;
       }
       std::thread::sleep(Duration::from_millis(200));
     }
+    false
   })
 }
 
@@ -533,8 +547,23 @@ fn spawn_shutdown_watcher(
 // macOS: dns-sd
 // ---------------------------------------------------------------------------
 
+/// Browse until shutdown or an unexpected exit, restarting `dns-sd` every [`BROWSE_REFRESH`].
 #[cfg(target_os = "macos")]
 fn run_browse_session(registry: &DeviceRegistry, shutdown: &watch::Receiver<bool>) -> Result<()> {
+  let mut ignored_groups = HashSet::new();
+  while browse_until_refresh(registry, shutdown, &mut ignored_groups)? {
+    tracing::debug!("refreshing Chromecast browse");
+  }
+  Ok(())
+}
+
+/// Run one `dns-sd -B`; returns `true` when it was stopped for a refresh.
+#[cfg(target_os = "macos")]
+fn browse_until_refresh(
+  registry: &DeviceRegistry,
+  shutdown: &watch::Receiver<bool>,
+  ignored_groups: &mut HashSet<String>,
+) -> Result<bool> {
   let mut child = spawn_dns_sd_browse()?;
   let stdout = child
     .stdout
@@ -544,8 +573,12 @@ fn run_browse_session(registry: &DeviceRegistry, shutdown: &watch::Receiver<bool
 
   let shared_child = Arc::new(std::sync::Mutex::new(child));
   let session_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-  let watcher = spawn_shutdown_watcher(Arc::clone(&shared_child), Arc::clone(&session_done), shutdown.clone());
-  let mut ignored_groups = HashSet::new();
+  let watcher = spawn_shutdown_watcher(
+    Arc::clone(&shared_child),
+    Arc::clone(&session_done),
+    shutdown.clone(),
+    Instant::now() + BROWSE_REFRESH,
+  );
 
   for raw_line in reader.lines() {
     if *shutdown.borrow() {
@@ -561,7 +594,7 @@ fn run_browse_session(registry: &DeviceRegistry, shutdown: &watch::Receiver<bool
     match event.kind {
       BrowseKind::Add => match resolve_instance_dns_sd(&event.instance, shutdown) {
         Ok(CastService::DynamicGroup { device, capabilities }) => {
-          ignore_dynamic_group(registry, &device, capabilities, &mut ignored_groups);
+          ignore_dynamic_group(registry, &device, capabilities, ignored_groups);
         },
         Ok(CastService::Device(device)) => {
           let was_pending = registry.is_pending_leave(&device.id);
@@ -608,8 +641,7 @@ fn run_browse_session(registry: &DeviceRegistry, shutdown: &watch::Receiver<bool
   if let Ok(mut guard) = shared_child.lock() {
     terminate_child(&mut guard);
   }
-  drop(watcher.join());
-  Ok(())
+  Ok(watcher.join().unwrap_or(false))
 }
 
 #[cfg(target_os = "macos")]
@@ -1116,5 +1148,39 @@ Lookup Google-Cast-Group-0123456789abcdef0123456789abcdef._googlecast._tcp.local
     ignore_dynamic_group(&registry, &device, 198_756, &mut ignored);
     assert!(registry.leave("dyn").is_none());
     assert!(ignored.contains("Google-Cast-Group-dyn"));
+  }
+
+  /// Run the watcher over a child that never exits; returns its verdict once the child is gone.
+  #[cfg(target_os = "macos")]
+  fn watch_idle_child(refresh_at: Instant, shutdown: bool) -> bool {
+    let child = Command::new("sleep").arg("60").spawn().expect("spawn sleep");
+    let shared_child = Arc::new(std::sync::Mutex::new(child));
+    let session_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (_tx, rx) = watch::channel(shutdown);
+    let refreshed = spawn_shutdown_watcher(Arc::clone(&shared_child), session_done, rx, refresh_at)
+      .join()
+      .expect("watcher thread");
+    let status = shared_child.lock().expect("child lock").try_wait().expect("child status");
+    assert!(status.is_some(), "watcher must stop the child");
+    refreshed
+  }
+
+  #[test]
+  #[cfg(target_os = "macos")]
+  fn watcher_stops_the_browse_for_a_refresh() {
+    assert!(watch_idle_child(Instant::now(), false));
+  }
+
+  #[test]
+  #[cfg(target_os = "macos")]
+  fn watcher_shutdown_is_not_a_refresh() {
+    assert!(!watch_idle_child(Instant::now() + Duration::from_secs(60), true));
+    assert!(!watch_idle_child(Instant::now(), true));
+  }
+
+  #[test]
+  #[cfg(target_os = "macos")]
+  fn browse_refreshes_twice_within_the_stale_ttl() {
+    assert!(BROWSE_REFRESH * 2 < crate::registry::DEFAULT_STALE_TTL);
   }
 }
