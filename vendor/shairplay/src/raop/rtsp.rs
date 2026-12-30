@@ -275,21 +275,49 @@ fn handle_flush_inline(conn: &mut RaopConnection, request: &HttpRequest) {
     }
 }
 
-/// TEARDOWN: stop sessions owned by **this** connection, then close.
+/// Stream types a TEARDOWN names (`None` for an entry without one), or `None` when it has no
+/// `streams` and so ends the session.
+fn teardown_stream_types(request: &HttpRequest) -> Option<Vec<Option<u64>>> {
+    let body = plist::from_bytes::<plist::Value>(request.data()?).ok()?;
+    let streams = body.as_dictionary()?.get("streams")?.as_array()?;
+    let stream_type = |stream: &plist::Value| stream.as_dictionary()?.get("type")?.as_unsigned_integer();
+    Some(streams.iter().map(stream_type).collect())
+}
+
+/// TEARDOWN: end the named streams, or the whole session.
 ///
-/// Connection-scoped stop (sync active-audio stop only when this connection
-/// owns it, then abort this connection's dual-tracked tasks). A parallel
+/// With `streams` in the body the sender ends only those and keeps the connection, on which it
+/// can SETUP its next stream. Closing it would drop the receiver from the sender's output.
+///
+/// Without `streams`, stop the sessions owned by **this** connection, then close: the
+/// active audio only when this connection owns it, then its dual-tracked tasks. A parallel
 /// RC-only TEARDOWN must not murder another connection's live audio.
 /// Server-wide stop remains [`crate::raop::connection::RaopShared::hard_stop_sessions`].
 /// Clearing `playout` releases this connection's buffered-stream control handle.
-fn handle_teardown(conn: &mut RaopConnection, _request: &HttpRequest, response: &mut HttpResponse) -> Option<Vec<u8>> {
-    response.add_header("Connection", "close");
-    response.set_disconnect(true);
-    #[cfg(feature = "video")]
-    if let Some(mut rtp) = conn.raop_rtp.take() {
-        rtp.stop();
+fn handle_teardown(conn: &mut RaopConnection, request: &HttpRequest, response: &mut HttpResponse) -> Option<Vec<u8>> {
+    /// Remote-control stream: no audio behind it.
+    const REMOTE_CONTROL: Option<u64> = Some(130);
+    /// Video stream: its task ends only with the connection.
+    const VIDEO: Option<u64> = Some(110);
+
+    let stream_types = teardown_stream_types(request);
+    tracing::info!(?stream_types, "TEARDOWN");
+    let streams_only = stream_types.filter(|types| !types.contains(&VIDEO));
+    if streams_only
+        .as_ref()
+        .is_none_or(|types| types.iter().any(|kind| *kind != REMOTE_CONTROL))
+    {
+        #[cfg(feature = "video")]
+        if let Some(mut rtp) = conn.raop_rtp.take() {
+            rtp.stop();
+        }
+        conn.shared.stop_owned_audio(conn.connection_id);
+        let _ = conn.playout.take();
     }
-    conn.stop_connection_sessions();
-    let _ = conn.playout.take();
+    if streams_only.is_none() {
+        response.add_header("Connection", "close");
+        response.set_disconnect(true);
+        conn.stop_connection_sessions();
+    }
     None
 }

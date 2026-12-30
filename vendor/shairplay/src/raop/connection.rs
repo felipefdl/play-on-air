@@ -108,15 +108,8 @@ impl RaopShared {
             .push(handle);
     }
 
-    /// Stop only the sessions/tasks owned by `owner_id`.
-    ///
-    /// Order is load-bearing: the active-audio stop handle must run **before**
-    /// aborting tasks. Buffered playout registers a synchronous stop that sets
-    /// `stopped` and wakes the delivery thread and reader before the reader task is aborted.
-    ///
-    /// Detach-only: no joins or sleeps. Used by TEARDOWN so a stale RC connection
-    /// cannot murder a live audio session on another connection.
-    pub(crate) fn stop_connection_sessions(&self, owner_id: u64, owned_tasks: &mut Vec<tokio::task::AbortHandle>) {
+    /// Stop the active audio if connection `owner_id` owns it.
+    pub(crate) fn stop_owned_audio(&self, owner_id: u64) {
         let stop = {
             let mut guard = self.active_audio.lock().unwrap_or_else(PoisonError::into_inner);
             match guard.as_ref() {
@@ -127,6 +120,18 @@ impl RaopShared {
         if let Some(stop) = stop {
             stop();
         }
+    }
+
+    /// Stop only the sessions/tasks owned by `owner_id`.
+    ///
+    /// Order is load-bearing: the active-audio stop handle must run **before**
+    /// aborting tasks. Buffered playout registers a synchronous stop that sets
+    /// `stopped` and wakes the delivery thread and reader before the reader task is aborted.
+    ///
+    /// Detach-only: no joins or sleeps. Used by TEARDOWN so a stale RC connection
+    /// cannot murder a live audio session on another connection.
+    pub(crate) fn stop_connection_sessions(&self, owner_id: u64, owned_tasks: &mut Vec<tokio::task::AbortHandle>) {
+        self.stop_owned_audio(owner_id);
         for handle in owned_tasks.drain(..) {
             handle.abort();
         }

@@ -28,11 +28,37 @@ const SSRC_AAC_44100_STEREO: u32 = 0x1600_0000;
 const AUDIO_FORMAT_AAC_LC_44100_STEREO: u64 = 0x40_0000;
 /// Timeline id the sender stamps on every anchor (its own PTP clock identity).
 const TIMELINE_ID: u64 = 0x00E0_4CFF_FE68_0001;
+/// Audio key the sender gives each stream (`shk`).
+const STREAM_KEY: [u8; 32] = [0x5A; 32];
 /// Bound for a single RTSP request/response exchange.
 const RTSP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 3072-bit SRP group prime (RFC 5054) used by `HomeKit` pairing.
 const SRP_N_HEX: &str = "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864D87602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E208E24FA074E5AB3143DB5BFCE0FD108E4B82D120A93AD2CAFFFFFFFFFFFFFFFF";
+
+/// SETUP a buffered AAC stream and connect its data port.
+async fn open_stream(control: &mut Control, rtsp_port: u16) -> TcpStream {
+  let streams = plist_dict! {
+    "streams": [{
+      "type": 103,
+      "audioFormat": AUDIO_FORMAT_AAC_LC_44100_STEREO,
+      "ct": 4,
+      "sr": SAMPLE_RATE,
+      "spf": FRAME_SAMPLES,
+      "audioMode": "default",
+      "controlPort": 0,
+      "shk": plist::Value::Data(STREAM_KEY.to_vec()),
+    }],
+  };
+  let stream_setup = control.request("SETUP", rtsp_port, Some(&streams)).await;
+  assert_eq!(stream_setup.status, 200, "stream SETUP");
+  let data_port = stream_setup.stream_u64("dataPort").expect("dataPort");
+  let data = TcpStream::connect(("127.0.0.1", u16::try_from(data_port).expect("port")))
+    .await
+    .expect("connect buffered data port");
+  data.set_nodelay(true).expect("nodelay");
+  data
+}
 
 /// Raw AAC-LC access units (ADTS headers stripped) of one looping tone fixture.
 #[derive(Debug, Clone)]
@@ -122,7 +148,6 @@ impl Sender {
       "Control-Read-Encryption-Key",
     )
     .expect("control channel keys");
-    let shk = [0x5A_u8; 32];
     let mut control = Control { rtsp, channel, cseq: 2 };
 
     let setup = plist_dict! {
@@ -138,26 +163,7 @@ impl Sender {
       .await
       .expect("connect event channel");
 
-    let streams = plist_dict! {
-      "streams": [{
-        "type": 103,
-        "audioFormat": AUDIO_FORMAT_AAC_LC_44100_STEREO,
-        "ct": 4,
-        "sr": SAMPLE_RATE,
-        "spf": FRAME_SAMPLES,
-        "audioMode": "default",
-        "controlPort": 0,
-        "shk": plist::Value::Data(shk.to_vec()),
-      }],
-    };
-    let stream_setup = control.request("SETUP", rtsp_port, Some(&streams)).await;
-    assert_eq!(stream_setup.status, 200, "stream SETUP");
-    let data_port = stream_setup.stream_u64("dataPort").expect("dataPort");
-    let data = TcpStream::connect(("127.0.0.1", u16::try_from(data_port).expect("port")))
-      .await
-      .expect("connect buffered data port");
-    data.set_nodelay(true).expect("nodelay");
-
+    let data = open_stream(&mut control, rtsp_port).await;
     let record = control.request("RECORD", rtsp_port, None).await;
     assert_eq!(record.status, 200, "RECORD");
 
@@ -165,7 +171,7 @@ impl Sender {
       control,
       rtsp_port,
       data,
-      audio_cipher: ChaCha20Poly1305::new((&shk).into()),
+      audio_cipher: ChaCha20Poly1305::new((&STREAM_KEY).into()),
       _event: event,
       epoch: Instant::now(),
       next_nonce: 1,
@@ -220,6 +226,18 @@ impl Sender {
     let command = plist_dict! { "type": "updateMRNowPlayingInfo", "params": params };
     let reply = self.control.request_to("POST", "/command", Some(&command)).await;
     assert_eq!(reply.status, 200, "updateMRNowPlayingInfo");
+  }
+
+  /// SETUP a (new) buffered AAC stream on this connection and connect its data port.
+  pub(crate) async fn setup_stream(&mut self) {
+    self.data = open_stream(&mut self.control, self.rtsp_port).await;
+  }
+
+  /// `TEARDOWN` the buffered stream only; the session stays up.
+  pub(crate) async fn teardown_stream(&mut self) {
+    let body = plist_dict! { "streams": [{ "type": 103 }] };
+    let status = self.control("TEARDOWN", Some(&body)).await;
+    assert_eq!(status, 200, "stream TEARDOWN");
   }
 
   /// `TEARDOWN` the whole session.

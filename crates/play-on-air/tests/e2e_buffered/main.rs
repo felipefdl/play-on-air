@@ -526,6 +526,39 @@ async fn load_sends_the_track_known_after_the_app_launched() {
   tokio::task::spawn_blocking(move || cast.stop()).await.expect("fake Cast stop");
 }
 
+/// A `TEARDOWN` that names its stream ends the audio, not the session: the sender sets up its
+/// next stream on the same connection, and Cast plays it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_teardown_keeps_the_session_for_the_next_stream() {
+  let _serial = SERIAL.lock().await;
+  let harness = Harness::start("stream-teardown").await;
+  let (low, high) = fixtures();
+  let mut sender = Sender::connect(harness.rtsp_port).await;
+  sender.now_playing("First", None).await;
+  let first = Cursor { seq: 1, rtp: 0x1000_0000 };
+  let _low_end = sender
+    .send_frames(first, frames_for(20), |i| (&low, (i % FRAMES_PER_UNIT) as usize))
+    .await;
+  sender.play_at_now(first.rtp).await;
+  harness.wait_for_tone(Tone::Low, 1.0, START_DEADLINE).await;
+
+  sender.teardown_stream().await;
+  sender.now_playing("Second", None).await;
+  sender.setup_stream().await;
+  let second = Cursor { seq: 90_000, rtp: 0x5000_0000 };
+  let _high_end = sender
+    .send_frames(second, frames_for(20), |i| (&high, (i % FRAMES_PER_UNIT) as usize))
+    .await;
+  sender.play_at_now(second.rtp).await;
+  harness.wait_for_tone(Tone::High, 1.0, START_DEADLINE).await;
+
+  let commands = harness.cast.commands();
+  let last_load = commands.iter().rfind(|cmd| cmd.kind == "LOAD").expect("second LOAD");
+  assert_eq!(last_load.payload["media"]["metadata"]["title"], "Second");
+  sender.teardown().await;
+  harness.stop().await;
+}
+
 async fn wait_for_queue_update(cast: &FakeCast, index: usize) -> fake_cast::Command {
   tokio::time::timeout(Duration::from_secs(10), async {
     loop {
