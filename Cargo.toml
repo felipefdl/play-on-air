@@ -8,7 +8,7 @@ exclude = ["vendor/shairplay"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.100.1"
-version = "0.5.4"
+version = "0.5.5"
 license = "MIT"
 publish = false
 

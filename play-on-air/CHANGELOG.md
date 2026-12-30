@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.5
+
+### Fixes
+
+- stay connected when you skip a track in apps that end the stream between songs, such as YouTube Music; the iPhone no longer drops the speaker (#17)
+- show the right title and cover from the first song and after a skip, including covers that arrive after playback starts (#16)
+- stop showing the previous session's track when a new session starts (#16)
+- on Linux, announce speakers only on the LAN and not on Docker or Home Assistant container interfaces, which could rename them with a "(2)" suffix (#17)
+- on macOS, keep speakers available instead of dropping them 10 minutes after startup (#18, #19)
+
+### Known limits
+
+- when a song ends by itself, a Cast display keeps the previous title and cover until you skip or seek (#16)
+
 ## 0.5.4
 
 ### Security
