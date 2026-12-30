@@ -400,6 +400,9 @@ impl AudioHandler for RingHandler {
       "AirPlay session group"
     );
     *self.group.lock() = multi_select;
+    // The receiver outlives its sessions, so a new one must not LOAD the last one's track. Audio
+    // `Ended` is too broad a trigger: a format change ends the stream mid-track.
+    *self.now_playing.lock() = NowPlayingState::default();
   }
 
   fn on_volume(&self, volume: f32) {
@@ -1214,6 +1217,42 @@ mod tests {
     let with_cover = next_now_playing(&mut rx);
     assert_eq!(with_cover.title, meta.title);
     assert_eq!(with_cover.artwork.expect("resent album cover").body, first.body);
+  }
+
+  /// A LOAD can precede the sender's first metadata; it must not show the last session's track.
+  #[test]
+  fn now_playing_does_not_outlive_its_sender_session() {
+    let (handler, mut rx) = now_playing_handler();
+    let meta = TrackMetadata {
+      title: Some("Old song".to_owned()),
+      ..TrackMetadata::default()
+    };
+    let format = || AudioFormat {
+      codec: shairplay::AudioCodec::Pcm,
+      bits: 32,
+      channels: 2,
+      sample_rate: 44_100,
+    };
+    handler.on_session_group(&SessionGroup::default());
+    let first_stream = handler.audio_init(format());
+    handler.on_metadata(&meta);
+    handler.on_coverart("image/jpeg", b"old cover");
+
+    drop(first_stream);
+    let second_stream = handler.audio_init(format());
+    let same_session = handler.now_playing.lock().snapshot.clone();
+    assert_eq!(same_session.title, meta.title, "a format change keeps the track");
+    assert!(same_session.artwork.is_some());
+    drop(second_stream);
+
+    handler.on_session_group(&SessionGroup::default());
+    let next = handler.now_playing.lock().snapshot.clone();
+    assert!(next.title.is_none(), "last session's title");
+    assert!(next.artwork.is_none(), "last session's cover");
+
+    while rx.try_recv().is_ok() {}
+    handler.on_metadata(&meta);
+    assert_eq!(next_now_playing(&mut rx).title, meta.title, "replaying the same song is news");
   }
 
   #[test]
