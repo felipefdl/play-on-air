@@ -747,6 +747,13 @@ fn preferred_local_ipv4s_for_peer(peer: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
   out
 }
 
+/// Whether `name` is an interface AirPlay may be advertised on: not a container bridge,
+/// VM bridge, or tunnel.
+#[must_use]
+pub fn is_lan_interface(name: &str) -> bool {
+  iface_preference(name) >= 0
+}
+
 /// Lower is better. Negative = skip (virtual / container / tunnel).
 fn iface_preference(name: &str) -> i32 {
   if is_blacklisted_iface(name) {
@@ -1001,6 +1008,16 @@ mod tests {
     assert_eq!(iface_preference("eth0"), iface_preference("en0"));
     assert!(is_blacklisted_iface("tailscale0"));
     assert!(is_blacklisted_iface("wg0"));
+  }
+
+  #[test]
+  fn lan_interfaces_exclude_haos_container_networks() {
+    for name in ["eno1", "eth0", "end0", "wlan0", "br0", "enp3s0"] {
+      assert!(is_lan_interface(name), "{name} carries the LAN");
+    }
+    for name in ["hassio", "docker0", "veth1a2b3c4", "br-0f1e2d3c", "tailscale0", "utun3"] {
+      assert!(!is_lan_interface(name), "{name} must not carry AirPlay mDNS");
+    }
   }
 
   #[test]

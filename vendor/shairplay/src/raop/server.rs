@@ -70,6 +70,8 @@ pub struct RaopServerBuilder {
     pin: Option<String>,
     /// Register `_raop` / `_airplay` mDNS services on start.
     advertise: bool,
+    /// Interface names the mDNS daemon may announce on (`None` = all).
+    mdns_interface_filter: Option<fn(&str) -> bool>,
     /// UDP `(event, general)` ports of the PTP follower.
     ptp_ports: (u16, u16),
     #[cfg(feature = "video")]
@@ -100,6 +102,7 @@ impl RaopServerBuilder {
             release_lead: None,
             pin: None,
             advertise: true,
+            mdns_interface_filter: None,
             ptp_ports: (
                 crate::net::ptp::DEFAULT_PTP_EVENT_PORT,
                 crate::net::ptp::DEFAULT_PTP_GENERAL_PORT,
@@ -200,6 +203,17 @@ impl RaopServerBuilder {
     /// port directly and must not touch the network beyond localhost.
     pub fn advertise(mut self, advertise: bool) -> Self {
         self.advertise = advertise;
+        self
+    }
+
+    /// Announce the mDNS services only on interfaces whose name `accepts` returns `true` for.
+    ///
+    /// Default: every interface. A host that also has container or tunnel interfaces should
+    /// exclude them: announcing on those next to the LAN makes the responder conflict with its
+    /// own records and rename the receiver with a ` (2)` suffix. macOS ignores this, because
+    /// mDNSResponder owns interface selection there.
+    pub fn mdns_interface_filter(mut self, accepts: fn(&str) -> bool) -> Self {
+        self.mdns_interface_filter = Some(accepts);
         self
     }
 
@@ -306,6 +320,7 @@ impl RaopServerBuilder {
             name: self.name,
             hwaddr,
             advertise: self.advertise,
+            mdns_interface_filter: self.mdns_interface_filter,
             ptp_ports: self.ptp_ports,
         })
     }
@@ -333,6 +348,8 @@ pub struct RaopServer {
     hwaddr: Vec<u8>,
     /// Register mDNS services on start (see [`RaopServerBuilder::advertise`]).
     advertise: bool,
+    /// mDNS interface filter (see [`RaopServerBuilder::mdns_interface_filter`]).
+    mdns_interface_filter: Option<fn(&str) -> bool>,
     /// Configured PTP follower ports (see [`RaopServerBuilder::ptp_ports`]).
     ptp_ports: (u16, u16),
 }
@@ -408,7 +425,7 @@ impl RaopServer {
 
         if self.advertise {
             let info = self.service_info();
-            let mut mdns = MdnsService::new()?;
+            let mut mdns = MdnsService::new(self.mdns_interface_filter)?;
             mdns.register_raop(&info)?;
             mdns.register_airplay(&info)?;
             self.mdns = Some(mdns);

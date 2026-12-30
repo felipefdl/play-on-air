@@ -561,6 +561,7 @@ impl AirPlayReceiver {
       .audio_latency_samples(AUDIO_LATENCY_SAMPLES)
       .release_lead(CAST_READ_AHEAD)
       .advertise(options.advertise)
+      .mdns_interface_filter(crate::net::is_lan_interface)
       .pairing_store(pairing);
     if let Some((event, general)) = options.ptp_ports {
       builder = builder.ptp_ports(event, general);

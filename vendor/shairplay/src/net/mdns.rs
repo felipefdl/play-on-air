@@ -176,8 +176,9 @@ pub(crate) struct MdnsService {
 
 #[cfg(target_os = "macos")]
 impl MdnsService {
-    /// Create a new mDNS service manager.
-    pub(crate) fn new() -> Result<Self, NetworkError> {
+    /// Create a new mDNS service manager. mDNSResponder owns interface selection on macOS,
+    /// so the filter is unused.
+    pub(crate) fn new(_interface_filter: Option<fn(&str) -> bool>) -> Result<Self, NetworkError> {
         Ok(Self {
             raop_reg: None,
             airplay_reg: None,
@@ -245,8 +246,19 @@ pub(crate) struct MdnsService {
 #[cfg(not(target_os = "macos"))]
 impl MdnsService {
     /// Create a new mDNS service manager.
-    pub(crate) fn new() -> Result<Self, NetworkError> {
+    ///
+    /// With `interface_filter`, the daemon announces only on interfaces whose name the filter
+    /// accepts. Announcing on container bridges next to the LAN makes the daemon see its own
+    /// records with other addresses, lose the conflict tiebreak, and rename the host and
+    /// services with a ` (2)` suffix.
+    pub(crate) fn new(interface_filter: Option<fn(&str) -> bool>) -> Result<Self, NetworkError> {
         let daemon = mdns_sd::ServiceDaemon::new().map_err(|e| NetworkError::Mdns(format!("{e}")))?;
+        if let Some(accepts) = interface_filter {
+            let rejected = mdns_sd::IfPredicate::new(move |intf| !accepts(&intf.name));
+            daemon
+                .disable_interface(mdns_sd::IfKind::Predicate(rejected))
+                .map_err(|e| NetworkError::Mdns(format!("{e}")))?;
+        }
         Ok(Self {
             daemon,
             raop_fullname: None,
