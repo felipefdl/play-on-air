@@ -140,15 +140,19 @@ impl NowPlayingState {
     self.item_id = metadata.item_id;
     self.persistent_id = metadata.persistent_id;
 
+    // Senders send blank text for details they do not have yet; the real value follows.
+    let known = |text: &Option<String>| text.clone().filter(|value| !value.trim().is_empty());
+    let (title, artist, album) = (known(&metadata.title), known(&metadata.artist), known(&metadata.album));
+
     let current = &mut self.snapshot;
-    let title_changed = current.title != metadata.title;
-    let artist_changed = current.artist != metadata.artist;
-    let album_changed = current.album != metadata.album;
+    let title_changed = current.title != title;
+    let artist_changed = current.artist != artist;
+    let album_changed = current.album != album;
     let text_changed = title_changed || artist_changed || album_changed;
     // A sender can send one cover for an entire album. Without a shared album,
     // replacing known details invalidates the cover; filling in missing text can
     // follow a separately delivered image.
-    let same_album = !album_changed && current.album.as_ref().is_some_and(|name| !name.trim().is_empty());
+    let same_album = !album_changed && current.album.is_some();
     let clear_artwork = !same_album
       && current.artwork.is_some()
       && (id_changed
@@ -161,9 +165,9 @@ impl NowPlayingState {
     if clear_artwork {
       current.artwork = None;
     }
-    current.title.clone_from(&metadata.title);
-    current.artist.clone_from(&metadata.artist);
-    current.album.clone_from(&metadata.album);
+    current.title = title;
+    current.artist = artist;
+    current.album = album;
     Some(current.clone())
   }
 }
@@ -1253,6 +1257,36 @@ mod tests {
     while rx.try_recv().is_ok() {}
     handler.on_metadata(&meta);
     assert_eq!(next_now_playing(&mut rx).title, meta.title, "replaying the same song is news");
+  }
+
+  /// `YouTube` Music announces a track with a blank album, sends its cover, then names the album.
+  /// Apple Music can open a session with every detail blank.
+  #[test]
+  fn now_playing_treats_blank_text_as_missing() {
+    let (handler, mut rx) = now_playing_handler();
+    let track = |title: &str, album: &str| TrackMetadata {
+      title: Some(title.to_owned()),
+      artist: Some(String::new()),
+      album: Some(album.to_owned()),
+      ..TrackMetadata::default()
+    };
+    handler.on_metadata(&track("", " "));
+    assert!(rx.try_recv().is_err(), "blank details are no track");
+
+    handler.on_metadata(&track("First", "Album one"));
+    handler.on_coverart("image/jpeg", b"cover one");
+    while rx.try_recv().is_ok() {}
+
+    handler.on_metadata(&track("Second", ""));
+    let announced = next_now_playing(&mut rx);
+    assert_eq!(announced.album, None);
+    assert!(announced.artwork.is_none(), "the first track's cover");
+    handler.on_coverart("image/jpeg", b"cover two");
+    let cover = next_now_playing(&mut rx).artwork.expect("second cover");
+    handler.on_metadata(&track("Second", "Album two"));
+    let named = next_now_playing(&mut rx);
+    assert_eq!(named.album.as_deref(), Some("Album two"));
+    assert_eq!(named.artwork.expect("cover survives the album name").id, cover.id);
   }
 
   #[test]

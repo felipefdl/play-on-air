@@ -68,6 +68,10 @@ pub struct CastTrack {
   pub image_url: Option<String>,
 }
 
+/// Reads the track to show at the moment a LOAD is sent. Launching the receiver app can take
+/// seconds, and the default receiver takes track info only from a LOAD.
+pub type LatestTrack = std::sync::Arc<dyn Fn() -> CastTrack + Send + Sync>;
+
 impl CastTrack {
   const fn is_empty(&self) -> bool {
     self.title.is_none() && self.artist.is_none() && self.album.is_none() && self.image_url.is_none()
@@ -149,13 +153,6 @@ impl MediaLoadRequest {
       stream_kind: kind,
       track: CastTrack::default(),
     }
-  }
-
-  /// Attach now-playing metadata.
-  #[must_use]
-  pub fn with_track(mut self, track: CastTrack) -> Self {
-    self.track = track;
-    self
   }
 
   /// Convert to `rust_cast` [`Media`] for wire send.
@@ -246,8 +243,9 @@ pub fn media_session_from_status(
 ///
 /// Implemented by [`CastPool`]; every call blocks (bounded) and must run off the async runtime.
 pub trait CastControl: Send + Sync + std::fmt::Debug {
-  /// LOAD media (launching or joining the Default Media Receiver).
-  fn load(&self, key: &str, request: MediaLoadRequest) -> Result<ActiveCastSession>;
+  /// LOAD media (launching or joining the Default Media Receiver). `latest_track` replaces the
+  /// request's track right before the LOAD is sent.
+  fn load(&self, key: &str, request: MediaLoadRequest, latest_track: Option<LatestTrack>) -> Result<ActiveCastSession>;
   /// Set receiver volume (`0.0..=1.0`).
   fn set_volume(&self, key: &str, level: f32) -> Result<()>;
   /// Read receiver volume (`0.0..=1.0`; muted is `0.0`).
@@ -298,7 +296,10 @@ mod tests {
 
   #[test]
   fn builds_flac_live_payload_with_music_metadata() {
-    let req = MediaLoadRequest::flac("http://192.168.1.2:8090/x.flac", CastStreamKind::Live).with_track(track());
+    let req = MediaLoadRequest {
+      track: track(),
+      ..MediaLoadRequest::flac("http://192.168.1.2:8090/x.flac", CastStreamKind::Live)
+    };
     let media: Media = req.to_media();
     assert_eq!(media.content_id, "http://192.168.1.2:8090/x.flac");
     assert_eq!(media.content_type, CONTENT_TYPE_FLAC);
@@ -321,7 +322,10 @@ mod tests {
 
   #[test]
   fn queue_update_replaces_current_item_metadata() {
-    let req = MediaLoadRequest::flac("http://192.168.1.2:8090/stream", CastStreamKind::Live).with_track(track());
+    let req = MediaLoadRequest {
+      track: track(),
+      ..MediaLoadRequest::flac("http://192.168.1.2:8090/stream", CastStreamKind::Live)
+    };
     let payload = req.queue_update_payload(9, 4, 1);
     assert_eq!(
       payload,

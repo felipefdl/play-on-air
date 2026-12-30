@@ -175,6 +175,23 @@ struct AppState {
   artwork: Arc<RwLock<Option<Arc<Artwork>>>>,
 }
 
+/// Publishes now-playing artwork at `/artwork/<id>`; cloned into Cast LOADs, which read the
+/// track off the bridge's thread.
+#[derive(Debug, Clone)]
+pub struct ArtworkPublisher {
+  base_url: String,
+  slot: Arc<RwLock<Option<Arc<Artwork>>>>,
+}
+
+impl ArtworkPublisher {
+  /// Serve only `artwork` and return the URL Cast fetches it from (`None` serves nothing).
+  pub fn publish(&self, artwork: Option<Arc<Artwork>>) -> Option<String> {
+    let url = artwork.as_ref().map(|art| format!("{}/artwork/{}", self.base_url, art.id));
+    *self.slot.write() = artwork;
+    url
+  }
+}
+
 /// Running media server handle with public base URL.
 #[derive(Debug)]
 pub struct MediaServerHandle {
@@ -206,14 +223,12 @@ impl MediaServerHandle {
     *self.content.write() = content;
   }
 
-  /// Serve `artwork` at [`Self::artwork_url`] (`None` stops serving any artwork).
-  pub fn set_artwork(&self, artwork: Option<Arc<Artwork>>) {
-    *self.artwork.write() = artwork;
-  }
-
-  /// URL Cast fetches `artwork` from.
-  pub fn artwork_url(&self, artwork: &Artwork) -> String {
-    format!("{}/artwork/{}", self.base_url, artwork.id)
+  /// Publisher of the artwork this server serves.
+  pub fn artwork(&self) -> ArtworkPublisher {
+    ArtworkPublisher {
+      base_url: self.base_url.clone(),
+      slot: Arc::clone(&self.artwork),
+    }
   }
 
   /// Actively end in-flight LiveWav/LiveFlac bodies and refuse new pulls.
@@ -1505,8 +1520,11 @@ mod tests {
       content_type: "image/png".to_owned(),
       body: Bytes::from_static(b"\x89PNG-art"),
     });
-    assert_eq!(handle.artwork_url(&art), format!("{}/artwork/41", handle.base_url));
-    handle.set_artwork(Some(Arc::clone(&art)));
+    let artwork = handle.artwork();
+    assert_eq!(
+      artwork.publish(Some(Arc::clone(&art))),
+      Some(format!("{}/artwork/41", handle.base_url))
+    );
 
     let ok = get_raw(&host_port, "/artwork/41").await;
     let text = String::from_utf8_lossy(&ok);
@@ -1517,7 +1535,7 @@ mod tests {
     let stale = get_raw(&host_port, "/artwork/40").await;
     assert!(String::from_utf8_lossy(&stale).starts_with("HTTP/1.1 404"));
 
-    handle.set_artwork(None);
+    assert_eq!(artwork.publish(None), None);
     let cleared = get_raw(&host_port, "/artwork/41").await;
     assert!(String::from_utf8_lossy(&cleared).starts_with("HTTP/1.1 404"));
     handle.shutdown();

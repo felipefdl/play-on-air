@@ -26,9 +26,9 @@ use crate::net::CastRelayShutdown;
 use crate::registry::Device;
 
 use super::{
-  ActiveCastSession, CastControl, CastTrack, MEDIA_NAMESPACE, MULTIZONE_NAMESPACE, MediaLoadRequest, MediaPlayback,
-  MultizoneMember, PlaybackSessionUpdate, SetPlaybackDevices, get_status_payload, media_session_from_status,
-  parse_multizone_status_reply, parse_set_playback_devices_reply, volume_level_clamped,
+  ActiveCastSession, CastControl, CastTrack, LatestTrack, MEDIA_NAMESPACE, MULTIZONE_NAMESPACE, MediaLoadRequest,
+  MediaPlayback, MultizoneMember, PlaybackSessionUpdate, SetPlaybackDevices, get_status_payload,
+  media_session_from_status, parse_multizone_status_reply, parse_set_playback_devices_reply, volume_level_clamped,
 };
 
 /// Map Cast `Volume` from `get_status` to linear `0.0..=1.0` (muted → `0.0`).
@@ -520,6 +520,7 @@ enum CastWorkerCmd {
   /// success cannot install `active` (and must STOP the orphaned media session).
   Load {
     request: MediaLoadRequest,
+    latest_track: Option<LatestTrack>,
     reply: SyncSender<Result<ActiveCastSession>>,
     abandoned: Arc<AtomicBool>,
   },
@@ -884,12 +885,18 @@ impl CastControl for CastPool {
   ///
   /// On timeout the caller marks the op abandoned: a late worker success must STOP
   /// the session and must not leave `active` installed (B1).
-  fn load(&self, device_id: &str, request: MediaLoadRequest) -> Result<ActiveCastSession> {
+  fn load(
+    &self,
+    device_id: &str,
+    request: MediaLoadRequest,
+    latest_track: Option<LatestTrack>,
+  ) -> Result<ActiveCastSession> {
     let tx = self.cmd_tx(device_id)?;
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let abandoned = Arc::new(AtomicBool::new(false));
     tx.send(CastWorkerCmd::Load {
       request,
+      latest_track,
       reply: reply_tx,
       abandoned: Arc::clone(&abandoned),
     })
@@ -1319,8 +1326,8 @@ fn worker_main(
           }
         }
       },
-      CastWorkerCmd::Load { request, reply, abandoned } => {
-        let load_result = state.with_hard_deadline(|s| s.handle_load(request, &abandoned));
+      CastWorkerCmd::Load { request, latest_track, reply, abandoned } => {
+        let load_result = state.with_hard_deadline(|s| s.handle_load(request, latest_track.as_ref(), &abandoned));
         // If the caller already abandoned, never deliver Ok (and ensure no active).
         let deliver = if abandoned.load(Ordering::Acquire) {
           if state.active.is_some() {
@@ -2103,7 +2110,7 @@ impl WorkerState {
       "Cast recoverable IDLE/buffering; attempting internal re-LOAD"
     );
     let not_abandoned = AtomicBool::new(false);
-    match self.handle_load(load.request.clone(), &not_abandoned) {
+    match self.handle_load(load.request.clone(), None, &not_abandoned) {
       Ok(_session) => {
         tracing::info!(device_id = %self.device_id, "Cast media recovered via internal re-LOAD");
         if let Some(tx) = &self.media_recovered
@@ -2265,10 +2272,14 @@ impl WorkerState {
     }
   }
 
-  fn handle_load(&mut self, request: MediaLoadRequest, abandoned: &AtomicBool) -> Result<ActiveCastSession> {
+  fn handle_load(
+    &mut self,
+    mut request: MediaLoadRequest,
+    latest_track: Option<&LatestTrack>,
+    abandoned: &AtomicBool,
+  ) -> Result<ActiveCastSession> {
     self.last_load_at = Some(Instant::now());
-    let media = request.to_media();
-    match self.load_once(&media) {
+    match self.load_once(&mut request, latest_track) {
       Ok(session) => self.commit_load_session(session, request, abandoned),
       Err(err) => {
         if abandoned.load(Ordering::Acquire) {
@@ -2303,7 +2314,7 @@ impl WorkerState {
             self.device_id
           )));
         }
-        let session = self.load_once(&media).map_err(|retry_err| {
+        let session = self.load_once(&mut request, latest_track).map_err(|retry_err| {
           tracing::warn!(
             device_id = %self.device_id,
             error = %retry_err,
@@ -2385,7 +2396,8 @@ impl WorkerState {
     }
   }
 
-  fn load_once(&self, media: &rust_cast::channels::media::Media) -> Result<ActiveCastSession> {
+  /// Send one LOAD, leaving in `request` the track it was sent with.
+  fn load_once(&self, request: &mut MediaLoadRequest, latest_track: Option<&LatestTrack>) -> Result<ActiveCastSession> {
     let device = self
       .device
       .as_ref()
@@ -2414,9 +2426,12 @@ impl WorkerState {
       .connect(app.transport_id.as_str())
       .map_err(|err| Error::Cast(format!("warm app connection: {err}")))?;
 
+    if let Some(latest) = latest_track {
+      request.track = latest();
+    }
     let status = device
       .media
-      .load(app.transport_id.as_str(), app.session_id.as_str(), media)
+      .load(app.transport_id.as_str(), app.session_id.as_str(), &request.to_media())
       .map_err(|err| Error::Cast(format!("warm media load: {err}")))?;
 
     media_session_from_status(app.transport_id, app.session_id, &status)
@@ -3643,7 +3658,7 @@ mod tests {
   fn load_without_worker_errors() {
     let pool = CastPool::new(None);
     let request = MediaLoadRequest::wav("http://127.0.0.1:9/stream", CastStreamKind::Buffered);
-    let err = pool.load("missing-device", request).unwrap_err();
+    let err = pool.load("missing-device", request, None).unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("no warm Cast worker"), "expected missing-worker error, got: {msg}");
   }

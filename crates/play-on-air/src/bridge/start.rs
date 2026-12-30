@@ -9,7 +9,7 @@ use tokio::time::sleep;
 
 use crate::airplay::cast_linear_to_airplay_db;
 use crate::audio::{FLAC_BLOCK_SIZE, PcmRing};
-use crate::cast::{CastStreamKind, MediaLoadRequest};
+use crate::cast::{CastStreamKind, LatestTrack, MediaLoadRequest};
 use crate::error::{Error, Result};
 use crate::media::{MediaContent, MediaServer, MediaServerHandle};
 use crate::net::advertise_host_for_peer;
@@ -422,8 +422,7 @@ impl Bridge {
     stream_url: &str,
     egress: &mut EgressKind,
   ) -> Result<crate::cast::MediaSessionRef> {
-    // Metadata may change while the receiver tries FLAC. Read it anew for each attempt.
-    let track = || self.load_track(device_id, media, &device.name);
+    let track = self.latest_track(device_id, media, &device.name);
     match *egress {
       EgressKind::FlacLive => {
         media.set_content(MediaContent::LiveFlac {
@@ -434,7 +433,8 @@ impl Bridge {
         let flac_result = self
           .blocking_load(
             route,
-            MediaLoadRequest::flac(stream_url.to_owned(), CastStreamKind::Live).with_track(track()),
+            MediaLoadRequest::flac(stream_url.to_owned(), CastStreamKind::Live),
+            Arc::clone(&track),
           )
           .await?;
         match flac_result {
@@ -462,7 +462,8 @@ impl Bridge {
             self
               .blocking_load(
                 route,
-                MediaLoadRequest::wav(stream_url.to_owned(), CastStreamKind::Buffered).with_track(track()),
+                MediaLoadRequest::wav(stream_url.to_owned(), CastStreamKind::Buffered),
+                track,
               )
               .await?
           },
@@ -477,7 +478,8 @@ impl Bridge {
         self
           .blocking_load(
             route,
-            MediaLoadRequest::wav(stream_url.to_owned(), CastStreamKind::Buffered).with_track(track()),
+            MediaLoadRequest::wav(stream_url.to_owned(), CastStreamKind::Buffered),
+            track,
           )
           .await?
       },
@@ -488,11 +490,18 @@ impl Bridge {
     &self,
     route: &Arc<CastRoute>,
     request: MediaLoadRequest,
+    track: LatestTrack,
   ) -> Result<std::result::Result<crate::cast::MediaSessionRef, Error>> {
     let pool = Arc::clone(&self.cast_pool);
     let load_route = Arc::clone(route);
     tokio::task::spawn_blocking(move || {
-      cast_load_media(pool.as_ref(), &load_route, request, None, LoadVolumePolicy::PreserveDevice)
+      cast_load_media(
+        pool.as_ref(),
+        &load_route,
+        request,
+        Some(track),
+        LoadVolumePolicy::PreserveDevice,
+      )
     })
     .await
     .map_err(|join_err| Error::Bridge(format!("Cast load task join: {join_err}")))
@@ -519,7 +528,8 @@ impl Bridge {
     let session_alive = Arc::new(AtomicBool::new(true));
     let late_stop_allowed = Arc::new(AtomicBool::new(true));
     let last_volume_linear = Arc::new(Mutex::new(cast_linear));
-    let track = Arc::new(Mutex::new(self.load_track(device_id, &media, &device.name)));
+    let current_track = self.latest_track(device_id, &media, &device.name)();
+    let track = Arc::new(Mutex::new(current_track));
     let inflight_load = Arc::new(Mutex::new(None));
     let reload_flight = Arc::new(tokio::sync::Mutex::new(()));
 

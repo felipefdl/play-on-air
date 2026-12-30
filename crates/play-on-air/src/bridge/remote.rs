@@ -10,40 +10,45 @@
 //! event channel (`docs/ap2-receiver-spec.md` section 5). For a pause the bridge pauses locally
 //! first, as Apple's receiver does, so the sender's resulting rate-0 is not echoed back to Cast.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use shairplay::MediaRemoteCommand;
 
 use crate::airplay::NowPlaying;
-use crate::cast::{CastRemoteEvent, CastRemoteKind, CastTrack};
-use crate::media::MediaServerHandle;
+use crate::cast::{CastRemoteEvent, CastRemoteKind, CastTrack, LatestTrack};
+use crate::media::{ArtworkPublisher, MediaServerHandle};
 use crate::registry::CAST_GROUP_MODEL;
 
 use super::Bridge;
 use super::state::DeviceState;
 
-/// Cast metadata for `now_playing`, served from `media`. Without a sender title, the Cast
-/// device name stands in so the sink UI never shows a bare URL.
-fn cast_track(now_playing: &NowPlaying, media: &MediaServerHandle, fallback_title: &str) -> CastTrack {
+/// Cast metadata for `now_playing`, with its cover served through `artwork`. Without a sender
+/// title, the Cast device name stands in so the sink UI never shows a bare URL.
+fn cast_track(now_playing: &NowPlaying, artwork: &ArtworkPublisher, fallback_title: &str) -> CastTrack {
   CastTrack {
     title: Some(now_playing.title.clone().unwrap_or_else(|| fallback_title.to_owned())),
     artist: now_playing.artist.clone(),
     album: now_playing.album.clone(),
-    image_url: now_playing.artwork.as_deref().map(|art| media.artwork_url(art)),
+    image_url: artwork.publish(now_playing.artwork.clone()),
   }
 }
 
 impl Bridge {
-  /// Metadata for a LOAD on `media`: serves the current artwork there and builds the track.
-  pub(super) fn load_track(&self, device_id: &str, media: &MediaServerHandle, fallback_title: &str) -> CastTrack {
-    let now_playing = self
-      .airplay
-      .as_ref()
-      .and_then(|airplay| airplay.now_playing(device_id))
-      .unwrap_or_default();
-    media.set_artwork(now_playing.artwork.clone());
-    cast_track(&now_playing, media, fallback_title)
+  /// Reader of the receiver's current track for a LOAD on `media`.
+  pub(super) fn latest_track(&self, device_id: &str, media: &MediaServerHandle, fallback_title: &str) -> LatestTrack {
+    let airplay = self.airplay.clone();
+    let artwork = media.artwork();
+    let id = device_id.to_owned();
+    let fallback = fallback_title.to_owned();
+    Arc::new(move || {
+      let now_playing = airplay
+        .as_ref()
+        .and_then(|manager| manager.now_playing(&id))
+        .unwrap_or_default();
+      cast_track(&now_playing, &artwork, &fallback)
+    })
   }
 
   /// The sender's now-playing changed: refresh the live session's Cast metadata in place.
@@ -55,8 +60,7 @@ impl Bridge {
       let Some(DeviceState::Playing { session, .. }) = devices.get(device_id).map(|slot| &slot.state) else {
         return;
       };
-      session.media.set_artwork(now_playing.artwork.clone());
-      let track = cast_track(now_playing, &session.media, &session.cast_name);
+      let track = cast_track(now_playing, &session.media.artwork(), &session.cast_name);
       session.track.lock().clone_from(&track);
       let media_key = session.route.media();
       drop(devices);

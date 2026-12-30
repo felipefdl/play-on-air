@@ -36,7 +36,9 @@ use std::time::{Duration, Instant};
 
 use play_on_air::airplay::{AirPlayManager, AirPlaySessionEvent, ReceiverOptions, stable_raop_port};
 use play_on_air::bridge::{Bridge, RingLookup};
-use play_on_air::cast::{CastControl, CastPool, CastStreamKind, MediaLoadRequest, PlaybackDevice, SetPlaybackDevices};
+use play_on_air::cast::{
+  CastControl, CastPool, CastStreamKind, CastTrack, LatestTrack, MediaLoadRequest, PlaybackDevice, SetPlaybackDevices,
+};
 use play_on_air::media::CAST_READ_AHEAD;
 use play_on_air::registry::{Device, DeviceRegistry};
 use tokio::sync::mpsc;
@@ -482,6 +484,48 @@ async fn now_playing_follows_late_queue_item_without_interrupting_audio() {
   harness.stop().await;
 }
 
+/// Launching the receiver app can take seconds, and only a LOAD sets what the display shows:
+/// the track is read once the app runs, not when the LOAD was requested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn load_sends_the_track_known_after_the_app_launched() {
+  let _serial = SERIAL.lock().await;
+  let cast = FakeCast::start();
+  let media = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("media listener");
+  let media_url = format!("http://127.0.0.1:{}/stream", media.local_addr().expect("media addr").port());
+  let device = Device::new("late-title", "Late", "127.0.0.1", "localhost", cast.port(), "late-title");
+  let pool = Arc::new(CastPool::new(None));
+  pool.ensure(&device);
+
+  let (read_tx, read_rx) = std::sync::mpsc::channel();
+  let latest: LatestTrack = Arc::new(move || {
+    read_tx.send(Instant::now()).expect("report track read");
+    CastTrack {
+      title: Some("Late title".to_owned()),
+      ..CastTrack::default()
+    }
+  });
+  let flow_pool = Arc::clone(&pool);
+  let session = tokio::task::spawn_blocking(move || {
+    let request = MediaLoadRequest::flac(media_url, CastStreamKind::Live);
+    flow_pool.load("late-title", request, Some(latest))
+  })
+  .await
+  .expect("join LOAD")
+  .expect("LOAD");
+  assert_eq!(session.media_session_id, 1);
+
+  let commands = cast.commands();
+  let find = |kind: &str| commands.iter().find(|cmd| cmd.kind == kind).expect("Cast command");
+  let read_at = read_rx.try_recv().expect("track read for the LOAD");
+  assert!(find("LAUNCH").at < read_at, "track read before the app launched");
+  assert_eq!(find("LOAD").payload["media"]["metadata"]["title"], "Late title");
+
+  tokio::task::spawn_blocking(move || pool.shutdown())
+    .await
+    .expect("Cast pool shutdown");
+  tokio::task::spawn_blocking(move || cast.stop()).await.expect("fake Cast stop");
+}
+
 async fn wait_for_queue_update(cast: &FakeCast, index: usize) -> fake_cast::Command {
   tokio::time::timeout(Duration::from_secs(10), async {
     loop {
@@ -617,7 +661,11 @@ async fn multizone_expansion_moves_media_control_to_the_session_host() {
 
   let flow_pool = Arc::clone(&pool);
   let (session, update, leader_still_owns) = tokio::task::spawn_blocking(move || {
-    let session = flow_pool.load("mz-leader", MediaLoadRequest::flac(media_url.clone(), CastStreamKind::Live))?;
+    let session = flow_pool.load(
+      "mz-leader",
+      MediaLoadRequest::flac(media_url.clone(), CastStreamKind::Live),
+      None,
+    )?;
     let update = flow_pool.set_playback_devices(
       "mz-leader",
       SetPlaybackDevices {
@@ -642,7 +690,7 @@ async fn multizone_expansion_moves_media_control_to_the_session_host() {
     let paused = flow_pool.pause("mz-host")?;
     assert_eq!(paused.player_state, rust_cast::channels::media::PlayerState::Paused);
     // A re-LOAD (skip, stall) on the session host joins the running receiver: no LAUNCH.
-    drop(flow_pool.load("mz-host", MediaLoadRequest::flac(media_url, CastStreamKind::Live))?);
+    drop(flow_pool.load("mz-host", MediaLoadRequest::flac(media_url, CastStreamKind::Live), None)?);
     let leader_still_owns = flow_pool.pause("mz-leader").is_ok();
     Ok::<_, play_on_air::error::Error>((session, update, leader_still_owns))
   })
@@ -706,7 +754,7 @@ async fn failed_session_takeover_leaves_no_worker_in_control() {
 
   let flow_pool = Arc::clone(&pool);
   let (moved, leader_owns, host_owns) = tokio::task::spawn_blocking(move || {
-    drop(flow_pool.load("mz-gone", MediaLoadRequest::flac(media_url, CastStreamKind::Live))?);
+    drop(flow_pool.load("mz-gone", MediaLoadRequest::flac(media_url, CastStreamKind::Live), None)?);
     flow_pool.open_session_host("mz-gone-host", "127.0.0.1", port);
     let moved = flow_pool.move_session("mz-gone", "mz-gone-host", Some("not-running-here"));
     let leader_owns = flow_pool.pause("mz-gone").is_ok();

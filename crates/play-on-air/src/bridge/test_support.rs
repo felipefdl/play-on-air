@@ -225,8 +225,12 @@ impl CastControl for FakeCast {
   fn load(
     &self,
     key: &str,
-    request: crate::cast::MediaLoadRequest,
+    mut request: crate::cast::MediaLoadRequest,
+    latest_track: Option<crate::cast::LatestTrack>,
   ) -> crate::error::Result<crate::cast::MediaSessionRef> {
+    if let Some(latest) = latest_track {
+      request.track = latest();
+    }
     self.loaded_tracks.lock().push(request.track);
     self.record(CastCall::Load(key.to_owned()));
     let pending = self.load_hook.lock().take();

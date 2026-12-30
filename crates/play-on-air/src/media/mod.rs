@@ -3,5 +3,6 @@
 pub mod http;
 
 pub use http::{
-  Artwork, CAST_READ_AHEAD, MAX_ARTWORK_BYTES, MediaContent, MediaServer, MediaServerHandle, RolloverSignal,
+  Artwork, ArtworkPublisher, CAST_READ_AHEAD, MAX_ARTWORK_BYTES, MediaContent, MediaServer, MediaServerHandle,
+  RolloverSignal,
 };

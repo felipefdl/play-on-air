@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use crate::audio::PcmRing;
-use crate::cast::{CastControl, CastStreamKind, CastTrack, MediaLoadRequest};
+use crate::cast::{CastControl, CastStreamKind, CastTrack, LatestTrack, MediaLoadRequest};
 use crate::error::Result;
 use crate::media::RolloverSignal;
 
@@ -125,27 +125,27 @@ enum LoadAttempt {
 /// Cast LOAD helper (shared by initial start, rollover, flush, stall, resume).
 ///
 /// LOAD goes to the worker hosting the session (a multizone group endpoint once a group
-/// expanded); the volume restore goes to the owner's own speaker.
+/// expanded); the volume restore goes to the owner's own speaker. `latest_track` is read when
+/// the LOAD is sent, so a track that arrives while the receiver app launches is not missed.
 pub(super) fn cast_load_media(
   pool: &dyn CastControl,
   route: &CastRoute,
-  mut request: MediaLoadRequest,
-  current_track: Option<&Mutex<CastTrack>>,
+  request: MediaLoadRequest,
+  latest_track: Option<LatestTrack>,
   volume: LoadVolumePolicy,
 ) -> Result<crate::cast::MediaSessionRef> {
-  // A skip can deliver the next track and artwork while the re-LOAD waits for audio.
-  // Resolve the route first, then snapshot the track without holding either lock over I/O.
-  let media_key = route.media();
-  if let Some(track) = current_track {
-    request.track.clone_from(&track.lock());
-  }
-  let session = pool.load(&media_key, request)?;
+  let session = pool.load(&route.media(), request, latest_track)?;
   if let Some(level) = volume_after_load(volume)
     && let Err(err) = pool.set_volume(&route.volume(), level)
   {
     tracing::debug!(error = %err, "post-load Cast volume set failed");
   }
   Ok(session)
+}
+
+/// Reader of a live session's track, which now-playing changes keep current.
+fn session_track(track: Arc<Mutex<CastTrack>>) -> LatestTrack {
+  Arc::new(move || track.lock().clone())
 }
 
 /// Abort + join any prior in-flight LOAD so a new publish cannot race a detached handle.
@@ -204,7 +204,7 @@ pub(super) fn spawn_rollover_reload_loop(
           let load_pool = Arc::clone(&pool);
           let load_route = Arc::clone(&route);
           let url = stream_url.clone();
-          let load_track = Arc::clone(&track);
+          let load_track = session_track(Arc::clone(&track));
           let last_volume = *last_volume_linear.lock();
           let alive = Arc::clone(&session_alive);
           let late_stop = Arc::clone(&late_stop_allowed);
@@ -232,7 +232,7 @@ pub(super) fn spawn_rollover_reload_loop(
                 load_pool.as_ref(),
                 &load_route,
                 MediaLoadRequest::wav(url, CastStreamKind::Buffered),
-                Some(&load_track),
+                Some(load_track),
                 LoadVolumePolicy::Rollover { last_volume },
               );
               // Late LOAD after full end: STOP so playback cannot revive against a dead HTTP server.
@@ -486,7 +486,7 @@ impl Bridge {
           let _sent = result_tx.send(LoadAttempt::Paused);
           return;
         }
-        let result = cast_load_media(pool.as_ref(), &route, request, Some(&track), volume);
+        let result = cast_load_media(pool.as_ref(), &route, request, Some(session_track(track)), volume);
         // If pause landed during LOAD, treat success as late and STOP (B1/B2).
         if paused_flag.load(Ordering::Acquire) {
           let _ok = pool.stop_best_effort(&id, Duration::from_secs(2));
