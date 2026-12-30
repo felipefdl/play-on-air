@@ -31,6 +31,19 @@ the session it should STOP, so the speaker played out its read-ahead for about 1
 | Deselect the last speaker | `TEARDOWN`, `warm Cast STOP ok device_id=cast-session:...` | The group's Cast session stops (191 ms after the `TEARDOWN`) |
 | A speaker playing from one sender is added to another sender's group | `warm Cast STOP ok` for its solo session, then the multizone add | The solo stream stops (83 ms after the new session starts); the speaker joins the group 0.56 s later, in sync |
 
+## Track info on the default Cast receiver
+
+Sent straight to a Nest Audio playing a `LIVE` stream in the Default Media Receiver
+(`CC1AD845`), December 2026. Only a LOAD changes the track info.
+
+| Message | What the receiver does |
+|---|---|
+| `LOAD` with `metadata` | `GET_STATUS` and the queue item return the new title |
+| `QUEUE_UPDATE` of the current item: `media` alone, with every item field, with `jump: 0`, with `currentItemId`, or with `contentUrl` and `entity` | Answers with a normal `MEDIA_STATUS`, no error. `GET_STATUS` still returns the title from the LOAD, and the stream is not requested again |
+| `PLAY` with `customData.metadata` (what AirConnect sends) | Same: accepted, title unchanged. AirConnect sends it only to devices with a screen, where it launches its own receiver app (`46C1A819`) |
+
+So `Cast metadata QUEUE_UPDATE sent` in the log does not mean the display changed.
+
 ## Apple Home
 
 The home hub talks to PlayOnAir only to add, remove, or rename the speaker: `/pair-add`,
