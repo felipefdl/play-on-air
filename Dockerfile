@@ -3,7 +3,7 @@
 # PlayOnAir multi-stage image (glibc). Used by Home Assistant OS via GHCR.
 # Build args: BUILD_VERSION, BUILD_ARCH (HA: amd64 | aarch64)
 
-ARG BUILD_VERSION=0.5.5
+ARG BUILD_VERSION=0.5.6
 ARG BUILD_ARCH=amd64
 
 # -----------------------------------------------------------------------------

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.6
+
+### Fixes
+
+- fix a silent speaker when an iPhone reconnects after a long break and shows music as playing (#20, #21)
+
 ## 0.5.5
 
 ### Fixes
