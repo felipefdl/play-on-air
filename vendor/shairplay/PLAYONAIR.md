@@ -53,7 +53,9 @@ kicked the speaker advertisement but **iPhone Now Playing stayed connected**.
 18. **PTP follower** (`net::ptp`, spec section 3) replaces the drain-only sink: passive, per
     grandmaster clock identity, offset from two-step Sync/Follow_Up (or one-step Sync) through a
     16-sample minimum-delay filter with 3-sample step confirmation; locked after 4 samples, stale
-    after 3 s. SETUP `timingPeerInfo` adds and `timingPeerList` / SETPEERS (strings) / SETPEERSX
+    after 3 s. A timeline that resumes after going stale starts a new filter, since a sleeping
+    sender's clock stops and its old offset would anchor playback hours in the past.
+    SETUP `timingPeerInfo` adds and `timingPeerList` / SETPEERS (strings) / SETPEERSX
     (peer dictionaries) replace the session peer set; only timelines from session peers map
     anchors. Ports come from `RaopServerBuilder::ptp_ports` (default 319/320, `0` = ephemeral,
     readback `RaopServer::ptp_ports`); fixed ports are bound once per process and shared by every

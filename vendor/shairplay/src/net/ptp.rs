@@ -24,7 +24,8 @@
 //! session's peer set (SETUP `timingPeerInfo`, SETPEERS / SETPEERSX) are used for that session.
 //! A fresh peer timeline with fewer samples is *locking* (it locks within about half a second
 //! at 8 Hz Sync): an anchor on it is deferred until lock rather than falling back at once
-//! ([`AnchorMapping::Locking`]).
+//! ([`AnchorMapping::Locking`]). A timeline that resumes after a stale gap starts over the same way,
+//! because the sender's clock stops while it sleeps and the old offset no longer holds.
 //!
 //! Sockets are bound once per process for a given fixed port pair and shared by every
 //! [`crate::RaopServer`] that asks for it, so several advertised receivers in one process do not
@@ -347,6 +348,15 @@ impl ClockState {
         };
         let offset = master_ns.saturating_sub(rx);
         if let Some(timeline) = self.timelines.iter_mut().find(|t| t.clock_id == clock_id) {
+            // The sender's clock stops while it sleeps, so an offset from before a silent gap says
+            // nothing about now. Start over instead of treating the new samples as outliers.
+            if rx_ns.saturating_sub(timeline.last_sample_ns) > LOCK_STALE_NS {
+                tracing::debug!(
+                    clock_id = format_args!("{clock_id:016x}"),
+                    "PTP timeline resumed after a gap; filter reset"
+                );
+                timeline.filter = OffsetFilter::new();
+            }
             timeline.source = source;
             timeline.filter.push(offset);
             timeline.last_sample_ns = rx_ns;
@@ -810,6 +820,36 @@ mod tests {
         // Estimate = offset - 40 µs (least delayed); the 120 ms outlier never entered the window.
         let local = clock.to_local_ns(GM, offset + 10_000_000_000, &peers, 2_000_000_000);
         assert_eq!(local, Some(10_000_040_000));
+    }
+
+    /// A sender's clock stops while it sleeps, so its offset is unrelated to the one learned
+    /// before a silent gap. The first samples after the gap must not make the old offset map.
+    #[test]
+    fn stale_timeline_relocks_instead_of_mapping_with_the_old_offset() {
+        const SLEPT_NS: u64 = 8_818_000_000_000;
+        let clock = PtpClock::new();
+        let peers = [sender()];
+        let old_offset = 20_000_000_000_000u64;
+        for i in 0..8u64 {
+            let rx = 1_000_000_000 + i * 125_000_000;
+            feed_pair(&clock, i as u16, rx + old_offset, rx);
+        }
+
+        let resumed = 40_000_000_000_000u64;
+        let new_offset = old_offset - SLEPT_NS;
+        for i in 0..u64::from(LOCK_MIN_SAMPLES) {
+            let rx = resumed + i * 125_000_000;
+            assert!(
+                !matches!(clock.map(GM, rx + new_offset, &peers, rx), TimelineMapping::Locked(_)),
+                "sample {i}: the offset from before the gap must not map"
+            );
+            feed_pair(&clock, 100 + i as u16, rx + new_offset, rx);
+        }
+        let now = resumed + u64::from(LOCK_MIN_SAMPLES) * 125_000_000;
+        assert_eq!(
+            clock.map(GM, now + new_offset, &peers, now),
+            TimelineMapping::Locked(now)
+        );
     }
 
     /// A real clock step is accepted after consecutive confirming samples.
