@@ -98,7 +98,9 @@ Put reusable logic in a library crate, not only in `main`. HAOS packaging lives 
 
 ## Quality gate
 
-Before claiming work done (once the workspace exists):
+For focused verification, target the affected crate and tests with `cargo nextest run -p <crate> <filter>` or `cargo test -p <crate> <filter>`. New dependencies also require `cargo deny check` and `cargo audit`.
+
+Full workspace gate:
 
 ```bash
 # Prefer a root justfile when present; otherwise from workspace root:
@@ -110,7 +112,7 @@ cargo audit
 cargo machete
 ```
 
-Do not claim done on green unit tests alone if format, clippy, or supply-chain gates fail.
+Passing unit tests do not override formatting, Clippy, or supply-chain failures.
 
 ## Git
 
